@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/app"
@@ -196,6 +197,10 @@ func apiHomekitEvents(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+func apiHomekitEventsStatus(w http.ResponseWriter, r *http.Request) {
+	api.ResponseJSON(w, eventsStatus(time.Now()))
 }
 
 func findHomeKitURLs() map[string]*url.URL {

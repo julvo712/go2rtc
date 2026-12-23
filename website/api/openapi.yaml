@@ -1077,6 +1077,42 @@ paths:
         "404":
           description: Stream not found
 
+  /api/homekit/events:
+    get:
+      summary: Doorbell events (SSE)
+      description: |
+        Server-Sent Events stream of HomeKit doorbell button press events.
+        Events are sent with type `doorbell` and a JSON data payload.
+        `stream` is the configured stream name, `name` the key from the `events` config.
+      tags: [ HomeKit ]
+      responses:
+        "200":
+          description: SSE stream
+          content:
+            text/event-stream:
+              example: "event: doorbell\ndata: {\"stream\":\"doorbell\",\"name\":\"doorbell\",\"event\":\"single_press\",\"value\":0,\"timestamp\":\"2026-03-12T10:30:00Z\"}\n\n"
+
+  /api/homekit/events/status:
+    get:
+      summary: Doorbell listener status
+      description: |
+        State of every configured doorbell event listener, keyed by event name.
+        `last_ok_age_s` counts from the last successful subscribe or keepalive ping,
+        before the first success from listener start, so it keeps growing while disconnected.
+      tags: [ HomeKit ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              example:
+                doorbell:
+                  stream: doorbell
+                  connected: true
+                  last_ok: "2026-03-12T10:30:00Z"
+                  last_ok_age_s: 12
+                  last_press: ""
+
   /pair-setup:
     post:
       summary: HomeKit Pair Setup (HAP)

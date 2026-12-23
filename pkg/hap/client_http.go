@@ -24,7 +24,11 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if c.res != nil {
-		return <-c.res, c.err
+		res, ok := <-c.res
+		if !ok {
+			return nil, c.err
+		}
+		return res, nil
 	}
 	return http.ReadResponse(c.reader, req)
 }
