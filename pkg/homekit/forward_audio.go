@@ -1,257 +1,290 @@
 package homekit
 
 import (
-	"context"
 	"fmt"
 	"log"
+	"math/rand"
 	"net"
 	"os"
-	"os/exec"
-	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
-	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/pion/rtp"
 )
 
-// forwardAudioPipeline transcodes incoming ELD RTP (from camera SRTP) to Opus
-// RTP (for WebRTC consumers) via ffmpeg.
-type forwardAudioPipeline struct {
-	mu       sync.Mutex
-	closed   bool
-	cancel   context.CancelFunc
-	eldConn  *net.UDPConn   // sends ELD RTP to ffmpeg input
-	opusConn net.PacketConn // receives Opus RTP from ffmpeg output
-	sdpFile  string
+const forwardQueueSize = 100
 
-	// crash recovery
-	cmd        *exec.Cmd
-	bin        string
-	eldPort    int
-	opusPort   int
-	audioTrack *core.Receiver
-	recvCounter *int
-	configHex  string
+type forwardTiming struct {
+	idle  time.Duration // without packets until ffmpeg is stopped
+	retry time.Duration // min time between two starts of a crashing ffmpeg
 }
 
-// startForwardAudioPipeline sets up an ffmpeg process that decodes AAC-ELD RTP
-// and re-encodes as Opus RTP. Returns the pipeline (caller feeds ELD packets
-// via WriteELDPacket) and the output is written directly to audioTrack.
+var defaultForwardTiming = forwardTiming{
+	idle:  audioIdleTimeout,
+	retry: time.Second,
+}
+
+// forwardAudioPipeline transcodes AAC-ELD RTP packets (from the camera) to Opus
+// RTP packets (for WebRTC consumers) via ffmpeg.
 //
-// configHex is the AudioSpecificConfig hex for the camera's AAC-ELD stream.
-// If empty, a default for 16kHz mono ELD with LD-SBR is used.
-func startForwardAudioPipeline(audioTrack *core.Receiver, recvCounter *int, configHex string) (*forwardAudioPipeline, error) {
-	// Find free ports for ffmpeg input (ELD) and output (Opus)
-	eldListener, err := net.ListenPacket("udp", "127.0.0.1:0")
+// It should only get packets while there is a consumer: ffmpeg is started by a
+// packet and stopped after an idle time, so both a missing consumer and a
+// silent camera stop it.
+type forwardAudioPipeline struct {
+	probe      func() (*eldEncoder, error)
+	configHex  string // AudioSpecificConfig of the camera
+	sampleRate uint32
+	timing     forwardTiming
+	write      func(packet *rtp.Packet)
+
+	input chan *rtp.Packet
+	quit  chan struct{}
+	done  chan struct{}
+
+	// outlive ffmpeg, so consumers get one continuous stream
+	sequencer *rtpSequencer
+	ssrc      uint32
+
+	// only used by the run goroutine
+	errors     logLimiter
+	lastStart  time.Time
+	proc       *ffmpegProc
+	readerDone chan struct{}
+	sdpFile    string
+	eldConn    net.Conn     // ELD RTP to ffmpeg
+	opusConn   *net.UDPConn // Opus RTP from ffmpeg
+}
+
+func startForwardAudioPipeline(
+	probe func() (*eldEncoder, error), configHex string, sampleRate uint32,
+	timing forwardTiming, write func(packet *rtp.Packet),
+) *forwardAudioPipeline {
+	p := &forwardAudioPipeline{
+		probe:      probe,
+		configHex:  configHex,
+		sampleRate: sampleRate,
+		timing:     timing,
+		write:      write,
+		input:      make(chan *rtp.Packet, forwardQueueSize),
+		quit:       make(chan struct{}),
+		done:       make(chan struct{}),
+		sequencer:  newRTPSequencer(960, 48000), // 20 ms, the default of libopus
+		ssrc:       rand.Uint32(),
+	}
+	go p.run()
+	return p
+}
+
+// WriteRTP passes an AAC-ELD packet to ffmpeg. It never blocks, because it runs
+// in the SRTP goroutine that also serves the video.
+func (p *forwardAudioPipeline) WriteRTP(packet *rtp.Packet) {
+	select {
+	case p.input <- packet:
+	default:
+	}
+}
+
+// Close must be called once. It returns after ffmpeg is gone.
+func (p *forwardAudioPipeline) Close() {
+	close(p.quit)
+	<-p.done
+}
+
+func (p *forwardAudioPipeline) run() {
+	defer close(p.done)
+	defer p.stopFFmpeg()
+
+	idle := time.NewTimer(p.timing.idle)
+	defer idle.Stop()
+
+	for {
+		var exited <-chan struct{}
+		if p.proc != nil {
+			exited = p.proc.Done()
+		}
+
+		select {
+		case <-p.quit:
+			return
+
+		case packet := <-p.input:
+			idle.Reset(p.timing.idle)
+			p.handlePacket(packet)
+
+		case <-exited:
+			// also with exit code 0, the next packet starts it again
+			p.errors.Printf("[forward-audio] ffmpeg exited unexpectedly: %v", p.proc.err)
+			p.stopFFmpeg()
+
+		case <-idle.C:
+			if p.proc != nil {
+				log.Printf("[forward-audio] no consumer or no input, ffmpeg stopped")
+				p.stopFFmpeg()
+			}
+			p.lastStart = time.Time{} // not a crash, no delay for the next start
+		}
+	}
+}
+
+func (p *forwardAudioPipeline) handlePacket(packet *rtp.Packet) {
+	if p.proc == nil {
+		if time.Since(p.lastStart) < p.timing.retry {
+			return
+		}
+		if err := p.startFFmpeg(); err != nil {
+			p.errors.Printf("[forward-audio] ffmpeg start failed: %v", err)
+			return
+		}
+	}
+
+	// Packets are lost until ffmpeg listens on its port. Queued, they would be
+	// a permanent delay for the consumer.
+	if b, err := packet.Marshal(); err == nil {
+		_, _ = p.eldConn.Write(b)
+	}
+}
+
+func (p *forwardAudioPipeline) startFFmpeg() (err error) {
+	p.lastStart = time.Now()
+
+	decoder, err := p.probe()
 	if err != nil {
-		return nil, fmt.Errorf("forward: listen eld: %w", err)
+		return err
 	}
-	eldPort := eldListener.LocalAddr().(*net.UDPAddr).Port
 
-	opusListener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	defer func() {
+		if err != nil {
+			p.cleanup()
+		}
+	}()
+
+	// before the search for a free port, so it can't get the same one
+	p.opusConn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
-		eldListener.Close()
-		return nil, fmt.Errorf("forward: listen opus: %w", err)
-	}
-	opusPort := opusListener.LocalAddr().(*net.UDPAddr).Port
-
-	// Use provided ASC, or fall back to default for 16kHz mono ELD with LD-SBR
-	if configHex == "" {
-		configHex = "F8F0312C00BC00"
+		return err
 	}
 
-	sdp := fmt.Sprintf(
+	port, err := freeRTPPort()
+	if err != nil {
+		return err
+	}
+	if p.sdpFile, err = writeELDSDP(port, p.sampleRate, p.configHex); err != nil {
+		return err
+	}
+	if p.eldConn, err = net.Dial("udp4", fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
+		return err
+	}
+
+	opusPort := p.opusConn.LocalAddr().(*net.UDPAddr).Port
+	proc, err := startFFmpeg("forward-audio", decoder.bin, forwardArgs(p.sdpFile, opusPort))
+	if err != nil {
+		return err
+	}
+
+	p.proc = proc
+	p.readerDone = make(chan struct{})
+	go func(conn *net.UDPConn, done chan struct{}) {
+		p.readOpus(conn)
+		close(done)
+	}(p.opusConn, p.readerDone)
+
+	return nil
+}
+
+func (p *forwardAudioPipeline) stopFFmpeg() {
+	if p.proc == nil {
+		return
+	}
+	p.proc.Close()
+	_ = p.opusConn.Close()
+	<-p.readerDone
+	p.proc = nil
+	p.cleanup()
+}
+
+func (p *forwardAudioPipeline) cleanup() {
+	if p.opusConn != nil {
+		_ = p.opusConn.Close()
+		p.opusConn = nil
+	}
+	if p.eldConn != nil {
+		_ = p.eldConn.Close()
+		p.eldConn = nil
+	}
+	if p.sdpFile != "" {
+		_ = os.Remove(p.sdpFile)
+		p.sdpFile = ""
+	}
+}
+
+// readOpus passes the packets of one ffmpeg process to the consumers.
+func (p *forwardAudioPipeline) readOpus(conn *net.UDPConn) {
+	buf := make([]byte, 2048)
+	var last uint32
+	first := true
+
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+
+		var packet rtp.Packet
+		if err = packet.Unmarshal(append([]byte(nil), buf[:n]...)); err != nil {
+			continue
+		}
+
+		// ffmpeg begins with a random sequence and timestamp on every start
+		var step uint32
+		if !first {
+			step = packet.Timestamp - last
+		}
+		last = packet.Timestamp
+		first = false
+
+		var ok bool
+		if packet.SequenceNumber, packet.Timestamp, ok = p.sequencer.Follow(time.Now(), step); !ok {
+			continue
+		}
+		packet.SSRC = p.ssrc
+		p.write(&packet)
+	}
+}
+
+// forwardArgs for decoding the SDP input with libfdk_aac, because the native
+// AAC decoder doesn't support Low Delay SBR which HomeKit cameras use.
+func forwardArgs(sdpFile string, opusPort int) []string {
+	return []string{
+		"-hide_banner", "-loglevel", "error",
+		"-c:a", "libfdk_aac",
+		"-protocol_whitelist", "file,rtp,udp",
+		"-listen_timeout", "3600",
+		"-f", "sdp", "-i", sdpFile,
+		"-c:a", "libopus", "-ar", "48000", "-ac", "2", "-b:a", "64k",
+		"-f", "rtp", fmt.Sprintf("rtp://127.0.0.1:%d", opusPort),
+	}
+}
+
+func writeELDSDP(port int, sampleRate uint32, configHex string) (name string, err error) {
+	f, err := os.CreateTemp("", "go2rtc-forward-*.sdp")
+	if err != nil {
+		return "", err
+	}
+	_, err = fmt.Fprintf(f,
 		"v=0\r\n"+
 			"o=- 0 0 IN IP4 127.0.0.1\r\n"+
 			"s=forward\r\n"+
 			"c=IN IP4 127.0.0.1\r\n"+
 			"t=0 0\r\n"+
 			"m=audio %d RTP/AVP 110\r\n"+
-			"a=rtpmap:110 MPEG4-GENERIC/16000/1\r\n"+
+			"a=rtpmap:110 MPEG4-GENERIC/%d/1\r\n"+
 			"a=fmtp:110 %s%s\r\n",
-		eldPort, aac.FMTP, configHex,
+		port, sampleRate, aac.FMTP, configHex,
 	)
-
-	sdpFile, err := os.CreateTemp("", "go2rtc-forward-*.sdp")
+	_ = f.Close()
 	if err != nil {
-		eldListener.Close()
-		opusListener.Close()
-		return nil, fmt.Errorf("forward: create sdp: %w", err)
+		_ = os.Remove(f.Name())
+		return "", err
 	}
-	sdpFileName := sdpFile.Name()
-	sdpFile.WriteString(sdp)
-	sdpFile.Close()
-
-	// Close the ELD listener so ffmpeg can bind to the same port
-	eldListener.Close()
-
-	// Use ffmpeg with libfdk_aac for decoding — the native AAC decoder
-	// doesn't support Low Delay SBR which HomeKit cameras use.
-	ffmpegBin := findELDEncoder()
-	if ffmpegBin == "" {
-		ffmpegBin = "ffmpeg"
-	}
-
-	pipeline := &forwardAudioPipeline{
-		sdpFile:     sdpFileName,
-		opusConn:    opusListener,
-		eldPort:     eldPort,
-		opusPort:    opusPort,
-		audioTrack:  audioTrack,
-		recvCounter: recvCounter,
-		bin:         ffmpegBin,
-		configHex:   configHex,
-	}
-
-	if err := pipeline.startFFmpeg(); err != nil {
-		opusListener.Close()
-		os.Remove(sdpFileName)
-		return nil, fmt.Errorf("forward: %w", err)
-	}
-
-	// Create UDP connection to send ELD RTP to ffmpeg's input port
-	eldAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", eldPort))
-	eldSendConn, err := net.DialUDP("udp", nil, eldAddr)
-	if err != nil {
-		pipeline.Close()
-		return nil, fmt.Errorf("forward: dial eld: %w", err)
-	}
-	pipeline.eldConn = eldSendConn
-
-	// Read Opus RTP output from ffmpeg and write to audio track
-	go pipeline.readOpusAndForward()
-
-	return pipeline, nil
-}
-
-// startFFmpeg launches the ffmpeg process for ELD→Opus transcoding.
-func (p *forwardAudioPipeline) startFFmpeg() error {
-	ctx, cancel := context.WithCancel(context.Background())
-
-	cmd := exec.CommandContext(ctx, p.bin,
-		"-hide_banner", "-loglevel", "error",
-		"-c:a", "libfdk_aac",
-		"-protocol_whitelist", "file,rtp,udp",
-		"-f", "sdp", "-i", p.sdpFile,
-		"-c:a", "libopus", "-ar", "48000", "-ac", "2", "-b:a", "64k",
-		"-f", "rtp", fmt.Sprintf("rtp://127.0.0.1:%d", p.opusPort))
-
-	stderr, _ := cmd.StderrPipe()
-
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return fmt.Errorf("start ffmpeg: %w", err)
-	}
-
-	p.mu.Lock()
-	p.cmd = cmd
-	p.cancel = cancel
-	p.mu.Unlock()
-
-	go drainStderr("forward-audio", stderr)
-
-	go func() {
-		err := cmd.Wait()
-		p.mu.Lock()
-		closed := p.closed
-		p.mu.Unlock()
-		if !closed && err != nil {
-			log.Printf("[forward-audio] ffmpeg exited: %v — restarting", err)
-			p.restart()
-		}
-	}()
-
-	return nil
-}
-
-// restart relaunches the ffmpeg process after a crash.
-func (p *forwardAudioPipeline) restart() {
-	for i := 0; i < 3; i++ {
-		p.mu.Lock()
-		closed := p.closed
-		p.mu.Unlock()
-		if closed {
-			return
-		}
-
-		time.Sleep(time.Second)
-		log.Printf("[forward-audio] restart attempt %d/%d", i+1, 3)
-
-		if err := p.startFFmpeg(); err != nil {
-			log.Printf("[forward-audio] restart failed: %v", err)
-			continue
-		}
-		log.Printf("[forward-audio] ffmpeg restarted successfully")
-		return
-	}
-	log.Printf("[forward-audio] giving up after 3 restart attempts")
-}
-
-// WriteELDPacket forwards a decrypted ELD RTP packet from the camera to ffmpeg.
-func (p *forwardAudioPipeline) WriteELDPacket(packet *rtp.Packet) {
-	b, err := packet.Marshal()
-	if err != nil {
-		return
-	}
-	p.mu.Lock()
-	if !p.closed && p.eldConn != nil {
-		p.eldConn.Write(b)
-	}
-	p.mu.Unlock()
-}
-
-// readOpusAndForward reads Opus RTP packets from ffmpeg output and writes to track.
-// Runs in a loop with crash recovery: if the opusConn read fails, it waits
-// for ffmpeg to restart (handled by the cmd.Wait goroutine in startFFmpeg).
-func (p *forwardAudioPipeline) readOpusAndForward() {
-	buf := make([]byte, 2048)
-
-	for {
-		n, _, err := p.opusConn.ReadFrom(buf)
-		if err != nil {
-			p.mu.Lock()
-			closed := p.closed
-			p.mu.Unlock()
-			if !closed {
-				log.Printf("[forward-audio] read error: %v", err)
-			}
-			return
-		}
-
-		packet := &rtp.Packet{}
-		if err := packet.Unmarshal(buf[:n]); err != nil {
-			continue
-		}
-
-		p.audioTrack.WriteRTP(packet)
-		*p.recvCounter += len(packet.Payload)
-	}
-}
-
-func (p *forwardAudioPipeline) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.closed {
-		return nil
-	}
-	p.closed = true
-
-	if p.cancel != nil {
-		p.cancel()
-	}
-	if p.eldConn != nil {
-		p.eldConn.Close()
-	}
-	if p.opusConn != nil {
-		p.opusConn.Close()
-	}
-	if p.cmd != nil && p.cmd.Process != nil {
-		p.cmd.Process.Kill()
-	}
-	if p.sdpFile != "" {
-		os.Remove(p.sdpFile)
-	}
-	return nil
+	return f.Name(), nil
 }

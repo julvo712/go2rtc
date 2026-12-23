@@ -2,82 +2,115 @@ package homekit
 
 import (
 	"bufio"
-	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"os"
 	"os/exec"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
-	"github.com/AlexxIT/go2rtc/pkg/core"
-	"github.com/AlexxIT/go2rtc/pkg/srtp"
+	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/pion/rtp"
 )
 
-// backchannelPipeline manages the ffmpeg transcoding subprocess that converts
-// incoming Opus RTP packets (from WebRTC) to AAC-ELD and sends them to the
-// HomeKit camera via SRTP.
+const backchannelQueueSize = 100
+
+type backchannelTiming struct {
+	idle  time.Duration // without packets until the encoder is stopped
+	flush time.Duration // from encoder start until it listens on its port
+	retry time.Duration // min time between two starts of a crashing encoder
+}
+
+var defaultBackchannelTiming = backchannelTiming{
+	idle:  audioIdleTimeout,
+	flush: 300 * time.Millisecond,
+	retry: time.Second,
+}
+
+// backchannelPipeline transcodes Opus RTP packets (from WebRTC) to AAC-ELD RTP
+// packets for the HomeKit camera.
 //
 // Uses libfdk_aac with -latm 1 (LOAS transport, required for AAC-ELD) and
 // -f latm muxer (passes through LOAS frames from the encoder). The Go side
-// parses LOAS frames, extracts raw AAC access units, wraps them in RFC 3640,
-// and sends via SRTP.
+// parses LOAS frames, extracts raw AAC access units and wraps them in RFC 3640.
+//
+// The encoder only runs while there is input: it is stopped after an idle time
+// and started again by the next packet.
 type backchannelPipeline struct {
-	mu       sync.Mutex
-	closed   bool
-	cancel   context.CancelFunc
-	sendConn *net.UDPConn  // sends Opus RTP to ffmpeg input
-	stdout   io.ReadCloser // encoder stdout (LOAS stream)
-	sdpFile  string
+	encoder    *eldEncoder
+	sampleRate uint32
+	timing     backchannelTiming
+	sequencer  *rtpSequencer
+	write      func(packet *rtp.Packet)
 
-	// crash recovery
-	cmd       *exec.Cmd
-	bin       string
-	encoderArgs []string
-	session   *srtp.Session
-	sendCounter *int
-	tsIncrement uint32 // samples per frame, derived from codec clock rate
-	restartCount int   // increments on crash, resets on successful frame
+	input     chan *rtp.Packet
+	quit      chan struct{}
+	quitOnce  sync.Once
+	done      chan struct{}
+	lastStart time.Time
+
+	errors logLimiter // only used by the run goroutine
+
+	// state of the running encoder, only used by the run goroutine
+	proc       *ffmpegProc
+	readerDone chan struct{}
+	sdpFile    string
+	conn       net.Conn // Opus RTP to the encoder
+	flush      <-chan time.Time
+	ready      bool
+	queue      []*rtp.Packet
+	seq        uint16
 }
 
-// cachedELDEncoder is the result of findELDEncoder(), cached after first probe
-// to avoid spawning 3+ ffmpeg test processes on every backchannel start.
-var (
-	cachedELDEncoder     string
-	cachedELDEncoderOnce sync.Once
-)
+// eldEncoder is an ffmpeg binary with libfdk_aac and its supported options.
+type eldEncoder struct {
+	bin         string
+	frameLength bool
+	eldSbr      bool
+}
 
-// cachedELDOptions caches probe results for -frame_length and -eld_sbr
-var (
-	cachedFrameLength bool
-	cachedEldSbr      bool
-	cachedOptionsOnce sync.Once
-)
+// eldProber finds the ffmpeg binary and its options with short test runs. Only
+// successes are cached, because a run can also fail for lack of resources.
+type eldProber struct {
+	bins []string
 
-func findELDEncoder() string {
-	cachedELDEncoderOnce.Do(func() {
-		for _, bin := range []string{
-			"/usr/local/bin/ffmpeg-homebridge",
-			"/usr/local/bin/ffmpeg-fdk",
-			"ffmpeg-fdk",
-			"ffmpeg",
-		} {
-			testCmd := exec.Command(bin,
-				"-hide_banner", "-loglevel", "error",
-				"-f", "lavfi", "-i", "sine=frequency=440:duration=0.1",
-				"-c:a", "libfdk_aac", "-profile:a", "aac_eld",
-				"-ar", "16000", "-ac", "1",
-				"-f", "latm", os.DevNull)
-			if err := testCmd.Run(); err == nil {
-				cachedELDEncoder = bin
-				return
-			}
+	mu     sync.Mutex
+	cached eldEncoder
+}
+
+var defaultELDProber = &eldProber{bins: []string{
+	"/usr/local/bin/ffmpeg-homebridge",
+	"/usr/local/bin/ffmpeg-fdk",
+	"ffmpeg-fdk",
+	"ffmpeg",
+}}
+
+func probeELDEncoder() (*eldEncoder, error) {
+	return defaultELDProber.probe()
+}
+
+func (p *eldProber) probe() (*eldEncoder, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	c := &p.cached
+	if c.bin == "" {
+		i := slices.IndexFunc(p.bins, func(bin string) bool { return testELDOption(bin) })
+		if i < 0 {
+			return nil, errors.New("no ffmpeg with libfdk_aac found")
 		}
-	})
-	return cachedELDEncoder
+		c.bin = p.bins[i]
+	}
+	c.frameLength = c.frameLength || testELDOption(c.bin, "-frame_length", "480")
+	c.eldSbr = c.eldSbr || testELDOption(c.bin, "-eld_sbr", "1")
+
+	encoder := *c
+	return &encoder, nil
 }
 
 // testELDOption tests if an ffmpeg binary supports a specific libfdk_aac option.
@@ -94,35 +127,245 @@ func testELDOption(bin string, extraArgs ...string) bool {
 	return testCmd.Run() == nil
 }
 
-// probeELDOptions probes -frame_length 480 and -eld_sbr 1 support once and caches.
-func probeELDOptions(bin string) (frameLength, eldSbr bool) {
-	cachedOptionsOnce.Do(func() {
-		cachedFrameLength = testELDOption(bin, "-frame_length", "480")
-		cachedEldSbr = testELDOption(bin, "-eld_sbr", "1")
-	})
-	return cachedFrameLength, cachedEldSbr
+// step returns the samples per AAC-ELD frame. They do not depend on the rate.
+func (e *eldEncoder) step() uint32 {
+	if e.frameLength {
+		return 480
+	}
+	return 512
 }
 
-func startBackchannelPipeline(session *srtp.Session, sendCounter *int, clockRate uint32) (*backchannelPipeline, core.HandlerFunc, error) {
-	// Open a UDP port for ffmpeg to listen on for Opus RTP input.
-	// Keep the listener open (don't close+rebind) to avoid TOCTOU race.
-	inputAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
-	if err != nil {
-		return nil, nil, fmt.Errorf("backchannel: resolve: %w", err)
+// args for encoding the SDP input to AAC-ELD via LOAS.
+//
+// -latm 1 is required: without it, FDK-AAC defaults to ADTS transport which
+// only supports AAC-LC. The -f latm muxer detects LOAS in the encoder output
+// and passes it through unchanged.
+//
+// -listen_timeout: by default the sdp demuxer exits after some seconds without
+// packets, but idle handling is up to the pipeline.
+func (e *eldEncoder) args(sdpFile string, sampleRate uint32) []string {
+	args := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-protocol_whitelist", "file,rtp,udp",
+		"-listen_timeout", "3600",
+		"-f", "sdp", "-i", sdpFile,
+		"-c:a", "libfdk_aac", "-profile:a", "aac_eld",
+		"-latm", "1",
 	}
-	inputConn, err := net.ListenUDP("udp", inputAddr)
-	if err != nil {
-		return nil, nil, fmt.Errorf("backchannel: listen input: %w", err)
+	if e.frameLength {
+		args = append(args, "-frame_length", "480")
 	}
-	inputPort := inputConn.LocalAddr().(*net.UDPAddr).Port
-	// Don't close — ffmpeg needs to bind to this port, and we keep our
-	// sendConn pointing at it. The listener stays open for the pipeline lifetime.
-	// Actually we need to close the listener so ffmpeg can bind. But to avoid
-	// TOCTOU, we close it right before starting ffmpeg, minimizing the window.
-	inputConn.Close()
+	if e.eldSbr && sampleRate > 8000 { // FDK-AAC refuses SBR at 8 kHz
+		args = append(args, "-eld_sbr", "1")
+	}
+	return append(args,
+		"-ar", strconv.Itoa(int(sampleRate)), "-ac", "1", "-b:a", "24k",
+		"-f", "latm", "pipe:1")
+}
 
-	// Create SDP file describing the Opus RTP input stream
-	sdp := fmt.Sprintf(
+// startBackchannelPipeline starts the encoder right away, so it is warm when
+// the first packet arrives. The write func gets the numbered AAC-ELD packets.
+func startBackchannelPipeline(
+	encoder *eldEncoder, sampleRate uint32, timing backchannelTiming,
+	sequencer *rtpSequencer, write func(packet *rtp.Packet),
+) (*backchannelPipeline, error) {
+	p := &backchannelPipeline{
+		encoder:    encoder,
+		sampleRate: sampleRate,
+		timing:     timing,
+		sequencer:  sequencer,
+		write:      write,
+		input:      make(chan *rtp.Packet),
+		quit:       make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+	if err := p.startEncoder(); err != nil {
+		return nil, fmt.Errorf("backchannel: %w", err)
+	}
+	go p.run()
+	return p, nil
+}
+
+// WriteRTP passes an Opus packet to the encoder.
+func (p *backchannelPipeline) WriteRTP(packet *rtp.Packet) {
+	select {
+	case p.input <- packet:
+	case <-p.quit:
+	}
+}
+
+// Close returns after the last packet was sent and the encoder is gone.
+func (p *backchannelPipeline) Close() {
+	p.quitOnce.Do(func() { close(p.quit) })
+	<-p.done
+}
+
+func (p *backchannelPipeline) run() {
+	defer close(p.done)
+	defer p.stopEncoder()
+
+	idle := time.NewTimer(p.timing.idle)
+	defer idle.Stop()
+
+	for {
+		var exited <-chan struct{}
+		if p.proc != nil {
+			exited = p.proc.Done()
+		}
+
+		select {
+		case <-p.quit:
+			return
+
+		case packet := <-p.input:
+			idle.Reset(p.timing.idle)
+			p.handlePacket(packet)
+
+		case <-p.flush:
+			p.flush = nil
+			p.ready = true
+			for _, packet := range p.queue {
+				p.sendToEncoder(packet)
+			}
+			p.queue = nil
+
+		case <-exited:
+			p.errors.Printf("[backchannel] encoder exited unexpectedly: %v", p.proc.err)
+			p.stopEncoder()
+
+		case <-idle.C:
+			if p.proc != nil {
+				log.Printf("[backchannel] no input, encoder stopped")
+				p.stopEncoder()
+			}
+			p.lastStart = time.Time{} // not a crash, no delay for the next start
+		}
+	}
+}
+
+func (p *backchannelPipeline) handlePacket(packet *rtp.Packet) {
+	if p.ready {
+		p.sendToEncoder(packet)
+		return
+	}
+
+	if p.proc == nil {
+		// Packets during a crash backoff are dropped. Played later, they would
+		// delay everything after them.
+		if time.Since(p.lastStart) < p.timing.retry {
+			return
+		}
+		if err := p.startEncoder(); err != nil {
+			p.errors.Printf("[backchannel] encoder start failed: %v", err)
+			return
+		}
+	}
+
+	if len(p.queue) == backchannelQueueSize {
+		p.queue = p.queue[1:]
+	}
+	p.queue = append(p.queue, packet)
+}
+
+func (p *backchannelPipeline) sendToEncoder(packet *rtp.Packet) {
+	clone := rtp.Packet{
+		Header: rtp.Header{
+			Version:        2,
+			PayloadType:    111,
+			SequenceNumber: p.seq,
+			Timestamp:      packet.Timestamp,
+			SSRC:           0x12345678,
+			Marker:         packet.Marker,
+		},
+		Payload: packet.Payload,
+	}
+	p.seq++
+
+	if b, err := clone.Marshal(); err == nil {
+		_, _ = p.conn.Write(b)
+	}
+}
+
+func (p *backchannelPipeline) startEncoder() error {
+	p.lastStart = time.Now()
+
+	// a new port for every start, because an old one can be taken meanwhile
+	port, err := freeRTPPort()
+	if err != nil {
+		return err
+	}
+
+	sdpFile, err := writeOpusSDP(port)
+	if err != nil {
+		return err
+	}
+
+	conn, err := net.Dial("udp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		_ = os.Remove(sdpFile)
+		return err
+	}
+
+	proc, err := startFFmpeg("backchannel", p.encoder.bin, p.encoder.args(sdpFile, p.sampleRate))
+	if err != nil {
+		_ = conn.Close()
+		_ = os.Remove(sdpFile)
+		return err
+	}
+
+	p.proc = proc
+	p.sdpFile = sdpFile
+	p.conn = conn
+	p.flush = time.After(p.timing.flush)
+	p.readerDone = make(chan struct{})
+	go func(done chan struct{}) {
+		p.readLOASAndSend(proc.Stdout())
+		close(done)
+	}(p.readerDone)
+
+	return nil
+}
+
+func (p *backchannelPipeline) stopEncoder() {
+	if p.proc == nil {
+		return
+	}
+	p.proc.Close()
+	<-p.readerDone
+	_ = p.conn.Close()
+	_ = os.Remove(p.sdpFile)
+
+	p.proc = nil
+	p.flush = nil
+	p.ready = false
+	p.queue = nil
+}
+
+// freeRTPPort returns a port that is free together with the next one, because
+// ffmpeg also opens a socket for RTCP. Both are closed again for ffmpeg.
+func freeRTPPort() (port int, err error) {
+	for i := 0; i < 10; i++ {
+		var rtpConn, rtcpConn *net.UDPConn
+		if rtpConn, err = net.ListenUDP("udp4", nil); err != nil {
+			return 0, err
+		}
+		port = rtpConn.LocalAddr().(*net.UDPAddr).Port
+		rtcpConn, err = net.ListenUDP("udp4", &net.UDPAddr{Port: port + 1})
+		_ = rtpConn.Close()
+		if err == nil {
+			_ = rtcpConn.Close()
+			return port, nil
+		}
+	}
+	return 0, err
+}
+
+func writeOpusSDP(port int) (name string, err error) {
+	f, err := os.CreateTemp("", "go2rtc-backchannel-*.sdp")
+	if err != nil {
+		return "", err
+	}
+	_, err = fmt.Fprintf(f,
 		"v=0\r\n"+
 			"o=- 0 0 IN IP4 127.0.0.1\r\n"+
 			"s=backchannel\r\n"+
@@ -130,315 +373,156 @@ func startBackchannelPipeline(session *srtp.Session, sendCounter *int, clockRate
 			"t=0 0\r\n"+
 			"m=audio %d RTP/AVP 111\r\n"+
 			"a=rtpmap:111 opus/48000/2\r\n",
-		inputPort,
+		port,
 	)
-
-	sdpFile, err := os.CreateTemp("", "go2rtc-backchannel-*.sdp")
+	_ = f.Close()
 	if err != nil {
-		return nil, nil, fmt.Errorf("backchannel: create sdp: %w", err)
+		_ = os.Remove(f.Name())
+		return "", err
 	}
-	sdpFileName := sdpFile.Name()
-	if _, err := sdpFile.WriteString(sdp); err != nil {
-		sdpFile.Close()
-		os.Remove(sdpFileName)
-		return nil, nil, fmt.Errorf("backchannel: write sdp: %w", err)
-	}
-	sdpFile.Close()
+	return f.Name(), nil
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
+// readLOASAndSend reads LOAS frames from the encoder until its stdout ends,
+// extracts raw AAC-ELD frames, wraps them in RFC 3640 and sends them.
+func (p *backchannelPipeline) readLOASAndSend(stdout io.Reader) {
+	r := bufio.NewReaderSize(stdout, 4096)
 
-	eldEncoder := findELDEncoder()
-	if eldEncoder == "" {
-		cancel()
-		os.Remove(sdpFileName)
-		return nil, nil, fmt.Errorf("backchannel: no ffmpeg with libfdk_aac found")
-	}
-
-	// Derive timestamp increment from clock rate.
-	// AAC-ELD uses 480-sample frames at 16kHz = 30ms.
-	// At 24kHz the increment would be 720.
-	tsIncrement := uint32(480)
-	if clockRate > 0 {
-		// 480 samples per frame, scaled by clock rate relative to 16kHz base
-		tsIncrement = uint32(480 * clockRate / 16000)
-	}
-
-	pipeline := &backchannelPipeline{
-		sdpFile:     sdpFileName,
-		cancel:      cancel,
-		session:     session,
-		sendCounter: sendCounter,
-		tsIncrement: tsIncrement,
-	}
-
-	if err := pipeline.startEncoder(ctx, eldEncoder, sdpFileName); err != nil {
-		cancel()
-		os.Remove(sdpFileName)
-		return nil, nil, fmt.Errorf("backchannel: %w", err)
-	}
-
-	go pipeline.readLOASAndSend()
-
-	// Create UDP connection to send Opus RTP to ffmpeg's input port
-	ffmpegAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", inputPort))
-	sendConn, err := net.DialUDP("udp", nil, ffmpegAddr)
-	if err != nil {
-		pipeline.Close()
-		return nil, nil, fmt.Errorf("backchannel: dial ffmpeg: %w", err)
-	}
-	pipeline.sendConn = sendConn
-
-	var seq uint16
-	handler := func(packet *rtp.Packet) {
-		clone := rtp.Packet{
-			Header: rtp.Header{
-				Version:        2,
-				PayloadType:    111,
-				SequenceNumber: seq,
-				Timestamp:      packet.Timestamp,
-				SSRC:           0x12345678,
-				Marker:         packet.Marker,
-			},
-			Payload: packet.Payload,
-		}
-		seq++
-
-		b, err := clone.Marshal()
+	for {
+		// Find LOAS sync word: 0x56, then byte with top 3 bits = 111
+		b0, err := r.ReadByte()
 		if err != nil {
 			return
 		}
-		pipeline.mu.Lock()
-		if !pipeline.closed && pipeline.sendConn != nil {
-			pipeline.sendConn.Write(b)
+		if b0 != 0x56 {
+			continue
 		}
-		pipeline.mu.Unlock()
-	}
 
-	go func() {
-		<-ctx.Done()
-		pipeline.mu.Lock()
-		if pipeline.sendConn != nil {
-			pipeline.sendConn.Close()
-			pipeline.sendConn = nil
+		b1, err := r.ReadByte()
+		if err != nil {
+			return
 		}
-		pipeline.mu.Unlock()
-	}()
+		if b1&0xE0 != 0xE0 {
+			_ = r.UnreadByte()
+			continue
+		}
 
-	return pipeline, handler, nil
-}
-
-// startEncoder launches ffmpeg with libfdk_aac encoding AAC-ELD via LOAS.
-//
-// -latm 1 is required: without it, FDK-AAC defaults to ADTS transport which
-// only supports AAC-LC. The -f latm muxer detects LOAS in the encoder output
-// and passes it through unchanged.
-//
-// Optional flags (-eld_sbr 1, -frame_length 480) are probed and added if
-// supported, to match the camera's AudioSpecificConfig.
-func (p *backchannelPipeline) startEncoder(ctx context.Context, bin, sdpFile string) error {
-	args := []string{
-		"-hide_banner", "-loglevel", "error",
-		"-protocol_whitelist", "file,rtp,udp",
-		"-f", "sdp", "-i", sdpFile,
-		"-c:a", "libfdk_aac", "-profile:a", "aac_eld",
-		"-latm", "1",
-	}
-	frameLength, eldSbr := probeELDOptions(bin)
-	if frameLength {
-		args = append(args, "-frame_length", "480")
-	}
-	if eldSbr {
-		args = append(args, "-eld_sbr", "1")
-	}
-	args = append(args,
-		"-ar", "16000", "-ac", "1", "-b:a", "24k",
-		"-f", "latm", "pipe:1")
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("stdout pipe: %w", err)
-	}
-
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("stderr pipe: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start: %w", err)
-	}
-
-	p.cmd = cmd
-	p.bin = bin
-	p.encoderArgs = args
-	p.stdout = stdout
-
-	// Capture stderr for debugging — was missing entirely before
-	go drainStderr("backchannel", stderr)
-
-	return nil
-}
-
-func drainStderr(name string, stderr io.Reader) {
-	if stderr == nil {
-		return
-	}
-	scanner := bufio.NewScanner(stderr)
-	for scanner.Scan() {
-		log.Printf("[%s] ffmpeg: %s", name, scanner.Text())
-	}
-}
-
-// readLOASAndSend reads LOAS frames from the encoder's stdout, extracts
-// raw AAC-ELD frames, wraps them in RFC 3640, and sends via SRTP.
-// Runs in a loop with crash recovery: if ffmpeg dies, it restarts the encoder.
-func (p *backchannelPipeline) readLOASAndSend() {
-	for {
-		p.mu.Lock()
-		closed := p.closed
-		p.mu.Unlock()
-		if closed {
+		b2, err := r.ReadByte()
+		if err != nil {
 			return
 		}
 
-		r := bufio.NewReaderSize(p.stdout, 4096)
-
-		var timestamp uint32
-		var seq uint16
-		var firstFrame = true
-
-		for {
-			// Find LOAS sync word: 0x56, then byte with top 3 bits = 111
-			b0, err := r.ReadByte()
-			if err != nil {
-				log.Printf("[backchannel] stdout read error: %v — restarting encoder", err)
-				break
-			}
-			if b0 != 0x56 {
-				continue
-			}
-
-			b1, err := r.ReadByte()
-			if err != nil {
-				log.Printf("[backchannel] stdout read error: %v — restarting encoder", err)
-				break
-			}
-			if b1&0xE0 != 0xE0 {
-				r.UnreadByte()
-				continue
-			}
-
-			b2, err := r.ReadByte()
-			if err != nil {
-				log.Printf("[backchannel] stdout read error: %v — restarting encoder", err)
-				break
-			}
-
-			// Frame length from 13 bits: 5 bits from b1 + 8 bits from b2
-			frameLen := int(b1&0x1F)<<8 | int(b2)
-			if frameLen == 0 || frameLen > 8192 {
-				continue
-			}
-
-			// Read AudioMuxElement
-			ameBuf := make([]byte, frameLen)
-			if _, err := io.ReadFull(r, ameBuf); err != nil {
-				log.Printf("[backchannel] frame read error: %v — restarting encoder", err)
-				break
-			}
-
-			// Parse AudioMuxElement to extract raw AAC frame
-			aacFrame := extractAACFromAME(ameBuf, firstFrame)
-			firstFrame = false
-
-			if aacFrame == nil {
-				continue
-			}
-
-			// Successfully read a frame — reset crash counter
-			p.restartCount = 0
-
-			// Wrap in RFC 3640 format (single AU) and send via SRTP
-			payload := make([]byte, 4+len(aacFrame))
-			payload[0] = 0x00
-			payload[1] = 0x10 // 16 bits of AU headers
-			payload[2] = byte((len(aacFrame) << 3) >> 8)
-			payload[3] = byte((len(aacFrame) << 3) & 0xFF)
-			copy(payload[4:], aacFrame)
-
-			packet := &rtp.Packet{
-				Header: rtp.Header{
-					Version:        2,
-					Marker:         true,
-					SequenceNumber: seq,
-					Timestamp:      timestamp,
-				},
-				Payload: payload,
-			}
-			seq++
-			timestamp += p.tsIncrement
-
-			if sent, err := p.session.WriteRTP(packet); err == nil {
-				*p.sendCounter += sent
-			}
+		// Frame length from 13 bits: 5 bits from b1 + 8 bits from b2
+		frameLen := int(b1&0x1F)<<8 | int(b2)
+		if frameLen == 0 || frameLen > 8192 {
+			continue
 		}
 
-		// ffmpeg crashed or stdout EOF — attempt restart with backoff
-		p.mu.Lock()
-		closed = p.closed
-		p.mu.Unlock()
-		if closed {
+		// Read AudioMuxElement
+		ameBuf := make([]byte, frameLen)
+		if _, err = io.ReadFull(r, ameBuf); err != nil {
 			return
 		}
 
-		p.restartCount++
-		if p.restartCount > 10 {
-			log.Printf("[backchannel] encoder crashed %d times — giving up", p.restartCount)
-			return
+		// Parse AudioMuxElement to extract raw AAC frame
+		aacFrame := extractAACFromAME(ameBuf)
+		if aacFrame == nil {
+			continue
 		}
 
-		backoff := time.Duration(p.restartCount) * time.Second
-		if backoff > 10*time.Second {
-			backoff = 10 * time.Second
-		}
-		log.Printf("[backchannel] encoder crashed, restarting in %v...", backoff)
-		time.Sleep(backoff)
+		// Wrap in RFC 3640 format (single AU)
+		payload := make([]byte, 4+len(aacFrame))
+		payload[0] = 0x00
+		payload[1] = 0x10 // 16 bits of AU headers
+		payload[2] = byte((len(aacFrame) << 3) >> 8)
+		payload[3] = byte((len(aacFrame) << 3) & 0xFF)
+		copy(payload[4:], aacFrame)
 
-		// Recreate context for the new ffmpeg process
-		ctx, cancel := context.WithCancel(context.Background())
-		p.mu.Lock()
-		p.cancel = cancel
-		p.mu.Unlock()
-
-		// Reuse existing SDP file (still on disk)
-		if err := p.startEncoder(ctx, p.bin, p.sdpFile); err != nil {
-			log.Printf("[backchannel] encoder restart failed: %v — giving up", err)
-			cancel()
-			return
-		}
-		log.Printf("[backchannel] encoder restarted successfully")
+		seq, ts := p.sequencer.Next(time.Now())
+		p.write(&rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				Marker:         true,
+				SequenceNumber: seq,
+				Timestamp:      ts,
+			},
+			Payload: payload,
+		})
 	}
 }
 
 // extractAACFromAME extracts the raw AAC frame from an AudioMuxElement.
-// The first AME (useSameStreamMux=0) contains StreamMuxConfig and is skipped.
-// Subsequent AMEs (useSameStreamMux=1) contain PayloadLengthInfo + payload.
-func extractAACFromAME(data []byte, isFirst bool) []byte {
+// With useSameStreamMux=0 a StreamMuxConfig comes before the payload. FDK-AAC
+// repeats it in every 10th frame.
+func extractAACFromAME(data []byte) []byte {
 	if len(data) == 0 {
 		return nil
 	}
 
-	// useSameStreamMux is the top bit. If it's 0, this frame contains
-	// StreamMuxConfig — skip it (but only if we haven't seen any config yet).
-	// After the first frame, a 0 bit means a new StreamMuxConfig (config refresh).
+	offset := 1
 	if data[0]&0x80 == 0 {
-		return nil
+		if offset = skipStreamMuxConfig(data, offset); offset < 0 {
+			return nil
+		}
+	}
+	return extractPayloadFromBitOffset(data, offset)
+}
+
+// skipStreamMuxConfig returns the bit offset after the StreamMuxConfig
+// (ISO 14496-3, 1.7.3), or -1 if it is not like the one of our encoder:
+// a single AAC-ELD layer with one or two channels.
+func skipStreamMuxConfig(data []byte, offset int) int {
+	read := func(n int) int {
+		v := readBits(data, offset, n)
+		offset += n
+		return v
 	}
 
-	// useSameStreamMux=1: extract payload after PayloadLengthInfo
-	return extractPayloadFromBitOffset(data, 1)
+	// audioMuxVersion=0, allStreamsSameTimeFraming=1, numSubFrames=0,
+	// numProgram=0, numLayer=0
+	if read(1+1+6+4+3) != 1<<13 {
+		return -1
+	}
+
+	// AudioSpecificConfig
+	if read(5) != 31 || read(6) != aac.TypeAACELD-32 {
+		return -1
+	}
+	if read(4) == 15 {
+		read(24) // samplingFrequency
+	}
+	if channels := read(4); channels != 1 && channels != 2 {
+		return -1
+	}
+
+	// ELDSpecificConfig
+	read(1 + 3)       // frameLengthFlag, resilience flags
+	if read(1) == 1 { // ldSbrPresentFlag
+		read(1 + 1)             // ldSbrSamplingRate, ldSbrCrcFlag
+		read(1 + 4 + 4 + 3 + 2) // sbr_header
+		extra1, extra2 := read(1), read(1)
+		if extra1 == 1 {
+			read(2 + 1 + 2)
+		}
+		if extra2 == 1 {
+			read(2 + 2 + 1 + 1)
+		}
+	}
+	if read(4) != 0 { // eldExtType=ELDEXT_TERM
+		return -1
+	}
+	if read(2) != 0 { // epConfig
+		return -1
+	}
+
+	if read(3) != 0 { // frameLengthType
+		return -1
+	}
+	read(8)                           // latmBufferFullness
+	if read(1) != 0 || read(1) != 0 { // otherDataPresent, crcCheckPresent
+		return -1
+	}
+	return offset
 }
 
 // extractPayloadFromBitOffset reads PayloadLengthInfo starting at the given
@@ -487,32 +571,4 @@ func readBits(data []byte, bitOffset, n int) int {
 		}
 	}
 	return val
-}
-
-// Close shuts down the ffmpeg process and cleans up resources.
-func (p *backchannelPipeline) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.closed {
-		return nil
-	}
-	p.closed = true
-
-	if p.cancel != nil {
-		p.cancel()
-	}
-	if p.sendConn != nil {
-		p.sendConn.Close()
-	}
-	if p.stdout != nil {
-		p.stdout.Close()
-	}
-	if p.cmd != nil && p.cmd.Process != nil {
-		p.cmd.Process.Kill()
-	}
-	if p.sdpFile != "" {
-		os.Remove(p.sdpFile)
-	}
-	return nil
 }
