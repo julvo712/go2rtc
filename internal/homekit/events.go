@@ -3,9 +3,11 @@ package homekit
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"sync"
 	"time"
 
@@ -16,9 +18,9 @@ import (
 
 // HAP service/characteristic types for doorbell
 const (
-	TypeDoorbellService           = "121" // Doorbell service
-	TypeProgrammableSwitchEvent   = "73"  // Programmable Switch Event characteristic
-	TypeStatelessProgrammableSwitch = "89" // Stateless Programmable Switch service (fallback)
+	TypeDoorbellService             = "121" // Doorbell service
+	TypeProgrammableSwitchEvent     = "73"  // Programmable Switch Event characteristic
+	TypeStatelessProgrammableSwitch = "89"  // Stateless Programmable Switch service (fallback)
 )
 
 // Programmable Switch Event values
@@ -28,9 +30,27 @@ const (
 	SwitchEventLongPress   = 2
 )
 
+const (
+	maxWebhookResponseBody = 1 << 20 // 1 MiB
+	reconnectDelay         = 10 * time.Second
+	setupTimeout           = 10 * time.Second
+	pingInterval           = 30 * time.Second
+	pingTimeout            = 10 * time.Second
+
+	// right after subscribing the accessory may report the current value
+	// (null) which is not a press
+	initialStateWindow = 2 * time.Second
+)
+
+var webhookDelays = []time.Duration{
+	1 * time.Second, 2 * time.Second, 4 * time.Second,
+	8 * time.Second, 15 * time.Second, 30 * time.Second,
+}
+
 // DoorbellEvent is sent to webhook and SSE listeners when the doorbell is pressed.
 type DoorbellEvent struct {
-	Stream    string `json:"stream"`
+	Stream    string `json:"stream"` // configured stream name
+	Name      string `json:"name"`   // event name from the events config
 	Event     string `json:"event"`
 	Value     int    `json:"value"`
 	Timestamp string `json:"timestamp"`
@@ -42,8 +62,20 @@ type eventConfig struct {
 }
 
 var (
+	webhookHTTPClient = &http.Client{
+		Timeout: 10 * time.Second,
+		// Redirects can silently move a webhook to another host.
+		// Keep the configured destination explicit.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
 	sseListenersMu sync.Mutex
 	sseListeners   []chan DoorbellEvent
+
+	doorbellsMu sync.Mutex
+	doorbells   = map[string]*doorbell{}
 )
 
 func addSSEListener(ch chan DoorbellEvent) {
@@ -74,6 +106,31 @@ func notifySSEListeners(ev DoorbellEvent) {
 	sseListenersMu.Unlock()
 }
 
+// doorbell is one configured event listener and its status.
+type doorbell struct {
+	name    string
+	stream  string
+	webhook string
+	delays  []time.Duration
+
+	mu           sync.Mutex
+	started      time.Time
+	connected    bool
+	lastOK       time.Time
+	lastPress    time.Time
+	subscribedAt time.Time
+}
+
+func newDoorbell(name, stream, webhook string) *doorbell {
+	return &doorbell{
+		name:    name,
+		stream:  stream,
+		webhook: webhook,
+		delays:  webhookDelays,
+		started: time.Now(),
+	}
+}
+
 func initEvents() {
 	var cfg struct {
 		Mod map[string]eventConfig `yaml:"events"`
@@ -89,37 +146,65 @@ func initEvents() {
 		if streamName == "" {
 			streamName = name
 		}
-		go eventLoop(name, streamName, conf.Webhook)
+
+		webhook := conf.Webhook
+		if webhook != "" {
+			u, err := validateWebhookURL(webhook)
+			if err != nil {
+				log.Error().Err(sanitizeErr(err)).Msgf("[events] %s: invalid webhook URL, webhook disabled", name)
+				webhook = ""
+			} else {
+				log.Info().Msgf("[events] %s: webhook %s", name, safeURL(u))
+			}
+		}
+
+		d := newDoorbell(name, streamName, webhook)
+
+		doorbellsMu.Lock()
+		doorbells[name] = d
+		doorbellsMu.Unlock()
+
+		go d.loop()
 	}
 }
 
-func eventLoop(name, streamName, webhookURL string) {
-	const reconnectDelay = 10 * time.Second
-
+func (d *doorbell) loop() {
 	for {
-		err := runEventListener(name, streamName, webhookURL)
+		err := d.run()
+		d.setConnected(false)
 		if err != nil {
-			log.Error().Err(err).Msgf("[events] %s listener failed, reconnecting in %s", name, reconnectDelay)
+			log.Error().Err(err).Msgf("[events] %s listener failed, reconnecting in %s", d.name, reconnectDelay)
 		} else {
-			log.Warn().Msgf("[events] %s listener disconnected, reconnecting in %s", name, reconnectDelay)
+			log.Warn().Msgf("[events] %s listener disconnected, reconnecting in %s", d.name, reconnectDelay)
 		}
 		time.Sleep(reconnectDelay)
 	}
 }
 
-func runEventListener(name, streamName, webhookURL string) error {
-	// Get the homekit URL from the stream
-	stream := streams.Get(streamName)
+func (d *doorbell) setConnected(v bool) {
+	d.mu.Lock()
+	d.connected = v
+	d.mu.Unlock()
+}
+
+func (d *doorbell) markOK(now time.Time) {
+	d.mu.Lock()
+	d.lastOK = now
+	d.mu.Unlock()
+}
+
+func (d *doorbell) run() error {
+	stream := streams.Get(d.stream)
 	if stream == nil {
-		return fmt.Errorf("stream %q not found", streamName)
+		return fmt.Errorf("stream %q not found", d.stream)
 	}
 
 	rawURL := findHomeKitURL(stream.Sources())
 	if rawURL == "" {
-		return fmt.Errorf("stream %q has no homekit source", streamName)
+		return fmt.Errorf("stream %q has no homekit source", d.stream)
 	}
 
-	log.Info().Msgf("[events] %s: connecting to %s", name, streamName)
+	log.Info().Msgf("[events] %s: connecting to %s", d.name, d.stream)
 
 	client, err := hap.Dial(rawURL)
 	if err != nil {
@@ -127,101 +212,149 @@ func runEventListener(name, streamName, webhookURL string) error {
 	}
 	defer client.Close()
 
-	// Find the Programmable Switch Event characteristic
+	// a silent accessory must not hang the listener before the first ping
+	if err = client.Conn.SetReadDeadline(time.Now().Add(setupTimeout)); err != nil {
+		return err
+	}
+
 	acc, err := client.GetFirstAccessory()
 	if err != nil {
 		return fmt.Errorf("get accessories: %w", err)
 	}
 
-	switchEventIID := findSwitchEventIID(acc)
-	if switchEventIID == 0 {
-		return fmt.Errorf("no Programmable Switch Event characteristic found on %q", streamName)
+	iid := findSwitchEventIID(acc)
+	if iid == 0 {
+		return fmt.Errorf("no Programmable Switch Event characteristic found on %q", d.stream)
 	}
 
-	log.Info().Msgf("[events] %s: found switch event characteristic IID=%d", name, switchEventIID)
+	log.Info().Msgf("[events] %s: found switch event characteristic IID=%d", d.name, iid)
 
-	// Channel to signal when connection drops
-	done := make(chan error, 1)
-
-	// Set up event handler before starting the events reader
+	// OnEvent runs on the reader goroutine and must not block
 	client.OnEvent = func(res *http.Response) {
 		body, err := io.ReadAll(res.Body)
 		if err != nil {
-			log.Error().Err(err).Msgf("[events] %s: read event body", name)
+			log.Error().Err(err).Msgf("[events] %s: read event body", d.name)
 			return
 		}
-
-		var chars hap.JSONCharacters
-		if err := json.Unmarshal(body, &chars); err != nil {
-			log.Error().Err(err).Msgf("[events] %s: unmarshal event", name)
-			return
-		}
-
-		for _, char := range chars.Value {
-			if char.IID != switchEventIID {
-				continue
-			}
-
-			value := 0
-			if v, ok := char.Value.(float64); ok {
-				value = int(v)
-			}
-
-			eventName := "single_press"
-			switch value {
-			case SwitchEventDoublePress:
-				eventName = "double_press"
-			case SwitchEventLongPress:
-				eventName = "long_press"
-			}
-
-			log.Info().Msgf("[events] %s: doorbell %s", name, eventName)
-
-			ev := DoorbellEvent{
-				Stream:    name,
-				Event:     eventName,
-				Value:     value,
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
-			}
-
-			notifySSEListeners(ev)
-
-			if webhookURL != "" {
-				go fireWebhook(webhookURL, ev)
-			}
-		}
+		d.handleEvent(iid, body, time.Now())
 	}
 
-	// Start the events reader goroutine — this demuxes events from
-	// regular HTTP responses on the encrypted HAP connection.
+	// demuxes events from regular responses on the encrypted connection
 	client.StartEventsReader()
 
-	// Subscribe to the Programmable Switch Event characteristic
-	if err := client.SubscribeEvent(switchEventIID); err != nil {
+	if err = client.SubscribeEvent(iid); err != nil {
 		return fmt.Errorf("subscribe event: %w", err)
 	}
 
-	log.Info().Msgf("[events] %s: subscribed to doorbell events", name)
+	if err = client.Conn.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
 
-	// Keep the connection alive by reading until it drops.
-	// The eventsReader goroutine handles all incoming data; when the
-	// connection closes, the res channel will be closed and we'll get
-	// an error or zero-value read here.
-	//
-	// We use a keepalive ping (reading a characteristic) to detect
-	// dead connections faster than TCP timeouts.
-	go func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			if _, err := client.GetCharacters(fmt.Sprintf("1.%d", switchEventIID)); err != nil {
-				done <- fmt.Errorf("keepalive failed: %w", err)
-				return
-			}
+	now := time.Now()
+	d.mu.Lock()
+	d.subscribedAt = now
+	d.connected = true
+	d.lastOK = now
+	d.mu.Unlock()
+
+	log.Info().Msgf("[events] %s: subscribed to doorbell events", d.name)
+
+	// keepalive detects dead connections faster than TCP timeouts
+	id := fmt.Sprintf("%d.%d", hap.DeviceAID, iid)
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		if err = client.Ping(id, pingTimeout); err != nil {
+			return fmt.Errorf("keepalive failed: %w", err)
 		}
-	}()
+		d.markOK(time.Now())
+	}
 
-	return <-done
+	return nil
+}
+
+// parsePress maps the raw characteristic value to an event. A null value
+// right after subscribing is the initial state, later it is taken as a press
+// because it is unknown what the device sends on a real press.
+func parsePress(value any, sinceSubscribe time.Duration) (event string, code int, ok bool) {
+	switch v := value.(type) {
+	case nil:
+		if sinceSubscribe < initialStateWindow {
+			return "", 0, false
+		}
+		return "single_press", SwitchEventSinglePress, true
+	case float64:
+		code = int(v)
+		if float64(code) != v {
+			return "", 0, false
+		}
+	case int:
+		code = v
+	default:
+		return "", 0, false
+	}
+
+	switch code {
+	case SwitchEventSinglePress:
+		return "single_press", code, true
+	case SwitchEventDoublePress:
+		return "double_press", code, true
+	case SwitchEventLongPress:
+		return "long_press", code, true
+	}
+	return "", 0, false
+}
+
+func (d *doorbell) handleEvent(iid uint64, body []byte, now time.Time) {
+	var chars hap.JSONCharacters
+	if err := json.Unmarshal(body, &chars); err != nil {
+		log.Error().Err(err).Msgf("[events] %s: unmarshal event", d.name)
+		return
+	}
+
+	for _, char := range chars.Value {
+		if char.IID != iid {
+			continue
+		}
+
+		d.mu.Lock()
+		var since time.Duration
+		if !d.subscribedAt.IsZero() {
+			since = now.Sub(d.subscribedAt)
+		}
+		d.mu.Unlock()
+
+		eventName, code, ok := parsePress(char.Value, since)
+		log.Info().Msgf("[events] %s: raw value %#v, press=%t", d.name, char.Value, ok)
+		if !ok {
+			continue
+		}
+
+		log.Info().Msgf("[events] %s: doorbell %s", d.name, eventName)
+
+		d.mu.Lock()
+		d.lastPress = now
+		d.mu.Unlock()
+
+		ev := DoorbellEvent{
+			Stream:    d.stream,
+			Name:      d.name,
+			Event:     eventName,
+			Value:     code,
+			Timestamp: now.UTC().Format(time.RFC3339),
+		}
+
+		notifySSEListeners(ev)
+
+		if d.webhook != "" {
+			go func() {
+				if err := postWebhook(d.webhook, ev, d.delays); err != nil {
+					log.Error().Err(err).Msgf("[events] %s: webhook failed", d.name)
+				}
+			}()
+		}
+	}
 }
 
 // findSwitchEventIID searches the accessory for a Programmable Switch Event
@@ -262,25 +395,120 @@ func findSwitchEventIID(acc *hap.Accessory) uint64 {
 	return 0
 }
 
-func fireWebhook(url string, ev DoorbellEvent) {
+// postWebhook sends the event, retrying on network errors, 429 and 5xx after
+// each of the delays. The returned error and all logs never contain the URL
+// path, query or credentials.
+func postWebhook(rawURL string, ev DoorbellEvent, delays []time.Duration) error {
+	u, err := validateWebhookURL(rawURL)
+	if err != nil {
+		return sanitizeErr(err)
+	}
+	host := safeURL(u)
+
 	body, err := json.Marshal(ev)
 	if err != nil {
-		log.Error().Err(err).Msg("[events] marshal webhook body")
-		return
+		return err
 	}
 
-	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Post(url, "application/json", bytes.NewReader(body))
+	for attempt := 0; ; attempt++ {
+		retry, err := postWebhookOnce(u, body)
+		if err == nil {
+			return nil
+		}
+		if !retry || attempt >= len(delays) {
+			return fmt.Errorf("webhook %s: %w", host, err)
+		}
+
+		log.Warn().Msgf("[events] webhook %s: %v, retry in %s", host, err, delays[attempt])
+		time.Sleep(delays[attempt])
+	}
+}
+
+func postWebhookOnce(u *neturl.URL, body []byte) (retry bool, err error) {
+	req, err := http.NewRequest(http.MethodPost, u.String(), bytes.NewReader(body))
 	if err != nil {
-		log.Error().Err(err).Msgf("[events] webhook POST to %s", url)
-		return
+		return false, sanitizeErr(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := webhookHTTPClient.Do(req)
+	if err != nil {
+		return true, sanitizeErr(err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.ReadAll(resp.Body)
 
-	if resp.StatusCode >= 400 {
-		log.Warn().Msgf("[events] webhook %s returned status %d", url, resp.StatusCode)
-	} else {
-		log.Trace().Msgf("[events] webhook %s returned status %d", url, resp.StatusCode)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebhookResponseBody))
+
+	switch {
+	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
+		return true, fmt.Errorf("status %d", resp.StatusCode)
+	case resp.StatusCode >= 300:
+		return false, fmt.Errorf("status %d", resp.StatusCode)
 	}
+	return false, nil
+}
+
+// sanitizeErr drops the full URL, that net/http puts in its errors
+func sanitizeErr(err error) error {
+	var ue *neturl.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
+// safeURL returns only scheme and host
+func safeURL(u *neturl.URL) string {
+	return u.Scheme + "://" + u.Host
+}
+
+func validateWebhookURL(rawURL string) (*neturl.URL, error) {
+	webhookURL, err := neturl.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse webhook URL: %w", err)
+	}
+	if webhookURL.Scheme != "http" && webhookURL.Scheme != "https" {
+		return nil, fmt.Errorf("unsupported webhook scheme %q", webhookURL.Scheme)
+	}
+	if webhookURL.Host == "" {
+		return nil, fmt.Errorf("webhook URL missing host")
+	}
+	return webhookURL, nil
+}
+
+type doorbellStatus struct {
+	Stream     string `json:"stream"`
+	Connected  bool   `json:"connected"`
+	LastOK     string `json:"last_ok"`
+	LastOKAgeS int64  `json:"last_ok_age_s"`
+	LastPress  string `json:"last_press"`
+}
+
+// eventsStatus reports every configured listener. The age counts from the
+// listener start until the first success, so it keeps growing while
+// disconnected.
+func eventsStatus(now time.Time) map[string]doorbellStatus {
+	doorbellsMu.Lock()
+	defer doorbellsMu.Unlock()
+
+	res := make(map[string]doorbellStatus, len(doorbells))
+	for name, d := range doorbells {
+		d.mu.Lock()
+		st := doorbellStatus{Stream: d.stream, Connected: d.connected}
+		ref := d.started
+		if !d.lastOK.IsZero() {
+			ref = d.lastOK
+			st.LastOK = d.lastOK.UTC().Format(time.RFC3339)
+		}
+		if !d.lastPress.IsZero() {
+			st.LastPress = d.lastPress.UTC().Format(time.RFC3339)
+		}
+		d.mu.Unlock()
+
+		if age := now.Sub(ref); age > 0 {
+			st.LastOKAgeS = int64(age / time.Second)
+		}
+		res[name] = st
+	}
+	return res
 }

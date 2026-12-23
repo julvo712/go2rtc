@@ -95,3 +95,84 @@ streams:
 homekit:
   aqara1:  # same stream ID from streams list
 ```
+
+## Doorbell Events
+
+You can subscribe to doorbell button press events from paired HomeKit doorbells (e.g. Aqara G4). Events are forwarded to a webhook URL and/or available via an SSE endpoint.
+
+This runs a separate HAP connection alongside the video stream, with auto-reconnect and keepalive pings.
+
+### Events Configuration
+
+```yaml
+streams:
+  doorbell: homekit://...
+
+events:
+  doorbell:
+    stream: "doorbell"        # references the stream name above (optional, defaults to event name)
+    webhook: "http://homeassistant.local:8123/api/webhook/doorbell_rang"
+```
+
+The webhook receives a JSON POST on each button press:
+
+```json
+{
+  "stream": "doorbell",
+  "name": "doorbell",
+  "event": "single_press",
+  "value": 0,
+  "timestamp": "2026-03-12T10:30:00Z"
+}
+```
+
+`stream` is the configured stream name, `name` is the key from the `events` config. `timestamp` is the time of the press and stays the same on retries.
+
+Supported events: `single_press`, `double_press`, `long_press`. A `null` value is taken as `single_press`, except within 2 seconds after subscribing (initial state).
+
+Failed webhook calls (network error, status 429 or 5xx) are retried after 1, 2, 4, 8, 15 and 30 seconds. Other 4xx and redirects (not followed) are not retried. Logs show only scheme and host of the webhook URL.
+
+### SSE Endpoint
+
+Connect to `/api/homekit/events` for a Server-Sent Events stream of all doorbell events:
+
+```
+GET /api/homekit/events
+
+event: doorbell
+data: {"stream":"doorbell","name":"doorbell","event":"single_press","value":0,"timestamp":"..."}
+```
+
+### Status Endpoint
+
+`GET /api/homekit/events/status` returns the state of every configured listener, keyed by event name (`{}` if none).
+
+```json
+{
+  "doorbell": {
+    "stream": "doorbell",
+    "connected": true,
+    "last_ok": "2026-03-12T10:30:00Z",
+    "last_ok_age_s": 12,
+    "last_press": ""
+  }
+}
+```
+
+`last_ok` is updated by a successful subscribe and every successful keepalive ping (every 30 seconds). Before the first success `last_ok` is empty and `last_ok_age_s` counts from listener start. A large `last_ok_age_s` (for example above 900) means the listener is down, so it is suited for a watchdog.
+
+### Home Assistant Example
+
+```yaml
+automation:
+  - alias: "Doorbell Rang"
+    trigger:
+      - platform: webhook
+        webhook_id: doorbell_rang
+        local_only: true
+    action:
+      - service: notify.mobile_app_phone
+        data:
+          title: "Doorbell"
+          message: "Someone is at the door!"
+```

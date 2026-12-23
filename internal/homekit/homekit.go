@@ -37,6 +37,7 @@ func Init() {
 	api.HandleFunc("api/homekit", apiHomekit)
 	api.HandleFunc("api/homekit/accessories", apiHomekitAccessories)
 	api.HandleFunc("api/homekit/events", apiHomekitEvents)
+	api.HandleFunc("api/homekit/events/status", apiHomekitEventsStatus)
 	api.HandleFunc("api/discovery/homekit", apiDiscovery)
 
 	initEvents()

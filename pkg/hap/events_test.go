@@ -308,3 +308,33 @@ func TestDialErrorClosesConn(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, <-closed, io.EOF)
 }
+
+func TestReadResponseTruncatedBody(t *testing.T) {
+	read := func(c *Client) error {
+		return within(t, 2*time.Second, func() error {
+			res, err := ReadResponse(c.reader, nil)
+			if err != nil {
+				return err
+			}
+			_, err = io.ReadAll(res.Body)
+			return err
+		})
+	}
+
+	t.Run("short body", func(t *testing.T) {
+		c, acc, raw := encPair(t)
+		_, err := io.WriteString(acc, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+		require.NoError(t, err)
+		require.NoError(t, raw.Close())
+		require.Error(t, read(c))
+	})
+
+	t.Run("cut frame", func(t *testing.T) {
+		c, _, raw := encPair(t)
+		// valid length, but the frame is cut off by the close
+		_, err := raw.Write(append([]byte{0x20, 0x00}, make([]byte, 5)...))
+		require.NoError(t, err)
+		require.NoError(t, raw.Close())
+		require.Error(t, read(c))
+	})
+}
