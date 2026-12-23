@@ -39,6 +39,7 @@ type Client struct {
 	backchannelCodec   *core.Codec                 // codec of the backchannel track (for deferred start)
 	backchannelTrack   *core.Receiver              // backchannel track (for deferred start)
 	backchannelSender  *core.Sender                // sender of the current mic
+	backchannelPending *core.Sender                // placeholder until Start, never started
 	backchannel        *backchannelPipeline        // ffmpeg Opus→AAC-ELD transcoder
 	probeEncoder       func() (*eldEncoder, error) // replaced in tests
 	sequencer          *rtpSequencer               // numbers all packets to audioSession
@@ -201,9 +202,24 @@ func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Rece
 		if err := c.startBackchannel(); err != nil {
 			return fmt.Errorf("homekit: late backchannel start: %w", err)
 		}
+		return nil
 	}
 
+	// The streams module forgets a mic track without senders, so it would not
+	// be restored after a reconnect.
+	pending := core.NewSender(media, codec).WithParent(track)
+	c.releasePending()
+	c.backchannelPending = pending
+
 	return nil
+}
+
+// releasePending must be called with backchannelMu held.
+func (c *Client) releasePending() {
+	if c.backchannelPending != nil {
+		c.backchannelPending.Close()
+		c.backchannelPending = nil
+	}
 }
 
 // unmuteSpeaker sets the Speaker service's Mute characteristic to false.
@@ -318,6 +334,7 @@ func (c *Client) startBackchannel() error {
 	}
 
 	sender.HandleRTP(track)
+	c.releasePending() // after HandleRTP, so the track always has a sender
 	c.backchannelSender = sender
 	c.Senders = append(c.Senders, sender)
 	return nil
@@ -539,6 +556,7 @@ func (c *Client) Stop() error {
 	c.backchannelMu.Lock()
 	c.backchannelStopped = true
 	c.stopBackchannel()
+	c.releasePending()
 	c.backchannelMu.Unlock()
 
 	// after the backchannel, because Start can still change Senders before
