@@ -235,6 +235,7 @@ func testClient(t *testing.T, bin string) (c *Client, readSeq func() uint16) {
 	_ = remote.Close()
 	c.hap.Conn = local
 	c.srtp.AddSession(c.audioSession)
+	t.Cleanup(func() { c.srtp.DelSession(c.audioSession) })
 	t.Cleanup(func() { _ = c.Stop() })
 
 	dec, err := psrtp.CreateContext(key, salt, psrtp.ProtectionProfileAes128CmHmacSha1_80, psrtp.SRTPReplayProtection(64))

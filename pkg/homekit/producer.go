@@ -43,14 +43,15 @@ type Client struct {
 	probeEncoder       func() (*eldEncoder, error) // replaced in tests
 	sequencer          *rtpSequencer               // numbers all packets to audioSession
 
-	forwardAudio *forwardAudioPipeline // ffmpeg ELD→Opus transcoder (camera mic → browser)
-
-	// audioMu protects lazy audio handler setup. Start() may run before any
-	// audio consumer connects (e.g. Frigate video-only). When a WebRTC consumer
-	// connects later, the audio track is set and the forward pipeline started.
-	audioMu      sync.Mutex
-	audioTrack   *core.Receiver
-	audioHandler core.HandlerFunc // current passthrough handler (for ELD consumers)
+	// audioMu protects Receivers and the fields below. Consumers can request
+	// audio at any time, also before Start or a long time after it.
+	audioMu       sync.Mutex
+	audioTracks   map[*core.Receiver]core.HandlerFunc // consumer tracks with camera audio
+	audioDeadline *time.Timer                         // extended by audio, only without video
+	forwardAudio  *forwardAudioPipeline               // ffmpeg ELD→Opus transcoder (camera mic → browser)
+	forwardTiming forwardTiming                       // replaced in tests
+	sessionsAdded bool                                // both SRTP sessions, set by Start
+	stopped       bool                                // set by Stop
 
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
@@ -75,7 +76,8 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 		hap:  conn,
 		srtp: server,
 
-		probeEncoder: probeELDEncoder,
+		probeEncoder:  probeELDEncoder,
+		forwardTiming: defaultForwardTiming,
 	}
 
 	return client, nil
@@ -344,99 +346,99 @@ func (c *Client) audioSampleRate() uint32 {
 	return 16000
 }
 
-// startForwardAudio sets up the ELD→Opus transcoding pipeline and wires
-// the audio session handler. Must be called with audioMu held.
-func (c *Client) startForwardAudio() {
-	if c.audioTrack == nil || c.audioSession == nil {
-		return
-	}
-	if c.forwardAudio != nil {
-		return // already started
-	}
-
-	// Build ASC from camera's audio config for the ffmpeg decoder
-	configHex := ""
-	if len(c.audioConfig.Codecs) > 0 && len(c.audioConfig.Codecs[0].CodecParams) > 0 && len(c.audioConfig.Codecs[0].CodecParams[0].SampleRate) > 0 {
-		param := c.audioConfig.Codecs[0].CodecParams[0]
-		srIdx := int(param.SampleRate[0])
-		if srIdx < len(audioSampleRates) {
-			asc := aac.EncodeConfig(aac.TypeAACELD, audioSampleRates[srIdx], param.Channels, true)
-			configHex = hex.EncodeToString(asc)
-		}
-	}
-
-	fwd, err := startForwardAudioPipeline(c.audioTrack, &c.Recv, configHex)
-	if err != nil {
-		log.Printf("[homekit] forward audio failed: %v", err)
-		return
-	}
-	c.forwardAudio = fwd
-	c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
-		fwd.WriteELDPacket(packet)
-		c.Recv += len(packet.Payload)
-	}
-	log.Printf("[homekit] forward audio pipeline started (ELD→Opus)")
-}
-
-// SetAudioTrack is called when a new consumer wants audio. If the forward
-// audio pipeline isn't running yet (because Start() ran with no audio
-// consumer), this starts it. For ELD passthrough consumers, it sets the
-// handler to write directly to the track.
-func (c *Client) SetAudioTrack(track *core.Receiver) {
+// GetTrack overrides core.Connection.GetTrack to register audio tracks for
+// handleAudio. Nothing is started here: the track is reused for later consumers
+// without a new call, so only its senders tell if someone listens.
+func (c *Client) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
 	c.audioMu.Lock()
 	defer c.audioMu.Unlock()
 
-	c.audioTrack = track
-
-	if track.Codec.Name == core.CodecOpus {
-		// Consumer wants Opus — start ELD→Opus transcoding if not already running
-		c.startForwardAudio()
-	} else {
-		// Consumer natively supports ELD — set passthrough handler
-		c.audioHandler = func(packet *rtp.Packet) {
-			track.WriteRTP(packet)
-			c.Recv += len(packet.Payload)
-		}
-		c.audioSession.OnReadRTP = timekeeper(c.audioHandler)
-		log.Printf("[homekit] audio passthrough started (ELD direct)")
-	}
-}
-
-// GetTrack overrides core.Connection.GetTrack to lazily start the forward
-// audio pipeline when a consumer requests an audio track. This handles the
-// case where Start() ran with a video-only consumer (e.g. Frigate) and the
-// audio handler was never set. When a WebRTC consumer later requests audio,
-// this triggers the ELD→Opus transcoding pipeline.
-func (c *Client) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
 	track, err := c.Connection.GetTrack(media, codec)
 	if err != nil {
 		return nil, err
 	}
-	if media.Kind == core.KindAudio && media.Direction == core.DirectionRecvonly {
-		c.SetAudioTrack(track)
+	if media.Kind == core.KindAudio && media.Direction == core.DirectionRecvonly && c.audioTracks[track] == nil {
+		if c.audioTracks == nil {
+			c.audioTracks = map[*core.Receiver]core.HandlerFunc{}
+		}
+		c.audioTracks[track] = c.audioHandler(track)
 	}
 	return track, nil
 }
 
+// audioHandler returns the way of a camera packet to the track. The handler is
+// called with audioMu held.
+func (c *Client) audioHandler(track *core.Receiver) core.HandlerFunc {
+	if track.Codec.Name == core.CodecOpus {
+		return func(packet *rtp.Packet) {
+			if !track.HasSenders() {
+				return
+			}
+			if c.forwardAudio == nil {
+				c.forwardAudio = startForwardAudioPipeline(
+					c.probeEncoder, c.audioSpecificConfig(), c.audioSampleRate(), c.forwardTiming, track.WriteRTP,
+				)
+			}
+			c.forwardAudio.WriteRTP(packet)
+		}
+	}
+
+	handler := timekeeper(track.WriteRTP)
+	return func(packet *rtp.Packet) {
+		clone := *packet // timekeeper changes the timestamp
+		handler(&clone)
+	}
+}
+
+// handleAudio gets all audio packets from the camera, in the SRTP goroutine.
+func (c *Client) handleAudio(packet *rtp.Packet) {
+	c.Recv += len(packet.Payload)
+
+	c.audioMu.Lock()
+	defer c.audioMu.Unlock()
+
+	if c.stopped {
+		return
+	}
+	if c.audioDeadline != nil {
+		c.audioDeadline.Reset(core.ConnDeadline)
+	}
+	for _, handler := range c.audioTracks {
+		handler(packet)
+	}
+}
+
+// audioSpecificConfig returns the ASC of the camera's AAC-ELD stream as hex.
+func (c *Client) audioSpecificConfig() string {
+	channels := uint8(1)
+	if len(c.audioConfig.Codecs) > 0 && len(c.audioConfig.Codecs[0].CodecParams) > 0 {
+		channels = c.audioConfig.Codecs[0].CodecParams[0].Channels
+	}
+	return hex.EncodeToString(aac.EncodeConfig(aac.TypeAACELD, c.audioSampleRate(), channels, true))
+}
+
 func (c *Client) Start() error {
-	if c.Receivers == nil {
+	c.audioMu.Lock()
+	receivers := c.Receivers
+	videoTrack := c.trackByKind(core.KindVideo)
+	c.audioMu.Unlock()
+
+	if receivers == nil {
 		return errors.New("producer without tracks")
 	}
 
-	if c.Receivers[0].Codec.Name == core.CodecJPEG {
+	if receivers[0].Codec.Name == core.CodecJPEG {
 		return c.startMJPEG()
 	}
 
-	videoTrack := c.trackByKind(core.KindVideo)
 	videoCodec := trackToVideo(videoTrack, &c.videoConfig.Codecs[0], c.MaxWidth, c.MaxHeight)
 
-	audioTrack := c.trackByKind(core.KindAudio)
 	// Always negotiate camera's native ELD codec, regardless of consumer codec.
-	// If the consumer wants Opus, we transcode ELD→Opus via ffmpeg below.
+	// If the consumer wants Opus, handleAudio transcodes ELD→Opus via ffmpeg.
 	audioCodec := trackToAudio(nil, &c.audioConfig.Codecs[0])
 
 	c.videoSession = &srtp.Session{Local: c.srtpEndpoint()}
-	c.audioSession = &srtp.Session{Local: c.srtpEndpoint()}
+	c.audioSession = &srtp.Session{Local: c.srtpEndpoint(), OnReadRTP: c.handleAudio}
 
 	var err error
 	c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
@@ -444,8 +446,21 @@ func (c *Client) Start() error {
 		return err
 	}
 
-	c.srtp.AddSession(c.videoSession)
-	c.srtp.AddSession(c.audioSession)
+	// handlers have to be complete before the sessions deliver packets
+	deadline := time.NewTimer(core.ConnDeadline)
+	if videoTrack != nil {
+		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
+			deadline.Reset(core.ConnDeadline)
+			videoTrack.WriteRTP(packet)
+			c.Recv += len(packet.Payload)
+		}
+	} else {
+		c.audioDeadline = deadline
+	}
+
+	if !c.addSessions() {
+		return errors.New("homekit: stopped during start")
+	}
 
 	// Store PayloadType and RTCPInterval so that WriteRTP (backchannel)
 	// uses the correct values when sending audio to the camera.
@@ -456,59 +471,39 @@ func (c *Client) Start() error {
 
 	c.startDeferredBackchannel()
 
-	deadline := time.NewTimer(core.ConnDeadline)
-
-	// Set up video handler
-	if videoTrack != nil {
-		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
-			deadline.Reset(core.ConnDeadline)
-			videoTrack.WriteRTP(packet)
-			c.Recv += len(packet.Payload)
-		}
-	}
-
-	// Set up audio handler — always install a handler even if no audio consumer
-	// is connected yet. The handler routes to a dynamically upgradeable target
-	// so that when a WebRTC consumer connects later wanting audio, we can
-	// start the ELD→Opus transcoding pipeline without re-running Start().
-	c.audioMu.Lock()
-	if audioTrack != nil {
-		c.audioTrack = audioTrack
-		needsTranscoding := audioTrack.Codec.Name == core.CodecOpus
-
-		if needsTranscoding {
-			c.startForwardAudio()
-		} else {
-			// Direct ELD passthrough (consumer natively supports ELD)
-			c.audioHandler = func(packet *rtp.Packet) {
-				if videoTrack == nil {
-					deadline.Reset(core.ConnDeadline)
-				}
-				audioTrack.WriteRTP(packet)
-				c.Recv += len(packet.Payload)
-			}
-			c.audioSession.OnReadRTP = timekeeper(c.audioHandler)
-		}
-	} else {
-		// No audio consumer yet — install a no-op handler that keeps the
-		// deadline alive if video is also absent, and can be upgraded later
-		// via startForwardAudio() or setAudioHandler().
-		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
-			// Camera is sending audio but no consumer wants it yet.
-			// Drop silently — the bytes are counted for deadline keepalive.
-			if videoTrack == nil {
-				deadline.Reset(core.ConnDeadline)
-			}
-		}
-	}
-	c.audioMu.Unlock()
-
+	deadline.Reset(core.ConnDeadline)
 	<-deadline.C
 
 	return nil
 }
 
+// addSessions returns false if Stop was faster, it would not remove them again.
+func (c *Client) addSessions() bool {
+	c.audioMu.Lock()
+	defer c.audioMu.Unlock()
+
+	if c.stopped {
+		return false
+	}
+	c.srtp.AddSession(c.videoSession)
+	c.srtp.AddSession(c.audioSession)
+	c.sessionsAdded = true
+	return true
+}
+
 func (c *Client) Stop() error {
+	c.audioMu.Lock()
+	c.stopped = true
+	forwardAudio := c.forwardAudio
+	c.forwardAudio = nil
+	c.audioMu.Unlock()
+
+	// before the receivers are closed, because it writes to one of them, and
+	// without audioMu, because the SRTP goroutine must not wait for ffmpeg
+	if forwardAudio != nil {
+		forwardAudio.Close()
+	}
+
 	// close the connection first, it unblocks a camera request that is made
 	// with backchannelMu held
 	err := c.Connection.Stop()
@@ -518,16 +513,13 @@ func (c *Client) Stop() error {
 	c.stopBackchannel()
 	c.backchannelMu.Unlock()
 
-	if c.forwardAudio != nil {
-		c.forwardAudio.Close()
-	}
-
-	if c.videoSession != nil && c.videoSession.Remote != nil {
+	c.audioMu.Lock()
+	if c.sessionsAdded {
 		c.srtp.DelSession(c.videoSession)
-	}
-	if c.audioSession != nil && c.audioSession.Remote != nil {
 		c.srtp.DelSession(c.audioSession)
+		c.sessionsAdded = false
 	}
+	c.audioMu.Unlock()
 
 	return err
 }

@@ -50,6 +50,13 @@ func (r *Receiver) Senders() []*Sender {
 	}
 }
 
+// HasSenders can be called while senders are added and removed.
+func (r *Receiver) HasSenders() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.childs) > 0
+}
+
 // Deprecated: should be removed
 func (r *Receiver) Replace(target *Receiver) {
 	MoveNode(&target.Node, &r.Node)

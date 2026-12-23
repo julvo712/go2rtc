@@ -171,3 +171,51 @@ func TestSequencerSRTPReplay(t *testing.T) {
 
 	require.Equal(t, 2000, accepted)
 }
+
+func TestSequencerFollow(t *testing.T) {
+	s := newRTPSequencer(960, 48000)
+	begin := time.Now()
+
+	for i, tc := range []struct {
+		at   time.Duration
+		step uint32
+		ts   uint32
+	}{
+		{0, 0, 0},
+		{20 * time.Millisecond, 960, 960},
+		{21 * time.Millisecond, 960, 1920},
+		{80 * time.Millisecond, 2880, 4800},                 // loss before the source
+		{100 * time.Millisecond, 0, 5760},                   // restart, already ahead
+		{10 * time.Second, 0, 480000},                       // restart after a pause
+		{10*time.Second + 1, 960, 480960},                   // burst
+		{20 * time.Second, 480000, 960000},                  // pause without restart
+		{20*time.Second + 1, 1<<32 - 960, 960960},           // backwards
+		{20*time.Second + 2, 1 << 31, 961920},               // jump
+		{20*time.Second + 20*time.Millisecond, 960, 962880}, // goes on
+	} {
+		seq, ts := s.Follow(begin.Add(tc.at), tc.step)
+		require.Equal(t, uint16(i), seq)
+		require.Equal(t, tc.ts, ts, "packet %d", i)
+	}
+}
+
+func TestSequencerFollowLeadBounded(t *testing.T) {
+	s := newRTPSequencer(960, 48000)
+	begin := time.Now()
+	now := begin
+
+	// every restart begins with a burst of packets from the start of ffmpeg
+	for i := 0; i < 200; i++ {
+		var ts uint32
+		for j := 0; j < 25; j++ {
+			step := uint32(960)
+			if j == 0 {
+				step = 0
+			}
+			_, ts = s.Follow(now, step)
+		}
+		lead := time.Duration(ts)*time.Second/48000 - now.Sub(begin)
+		require.LessOrEqual(t, lead, 500*time.Millisecond)
+		now = now.Add(time.Second)
+	}
+}

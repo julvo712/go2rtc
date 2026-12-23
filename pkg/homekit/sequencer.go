@@ -46,6 +46,29 @@ func (s *rtpSequencer) Next(now time.Time) (seq uint16, ts uint32) {
 	return s.seq, uint32(s.ts)
 }
 
+// Follow is like Next for a source with its own clock. The step is the distance
+// to its previous packet. If that is unknown (0) or implausible, because the
+// source was restarted or paused, the wall clock fills the gap.
+func (s *rtpSequencer) Follow(now time.Time, step uint32) (seq uint16, ts uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.last.IsZero() {
+		s.base = now
+	} else {
+		s.seq++
+
+		if step != 0 && step <= s.clockRate {
+			s.ts += uint64(step)
+		} else {
+			s.ts = max(s.ts+uint64(s.step), s.samples(now.Sub(s.base)))
+		}
+	}
+	s.last = now
+
+	return s.seq, uint32(s.ts)
+}
+
 // samples returns the duration in samples, rounded down to whole frames.
 func (s *rtpSequencer) samples(d time.Duration) uint64 {
 	// seconds and remainder apart, d*clockRate overflows after some days
