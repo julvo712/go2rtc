@@ -381,7 +381,9 @@ func TestReconnectAfterStartFailure(t *testing.T) {
 					if attempts.Add(1) > 2 {
 						return newReconnectTestProducer(), nil
 					}
-					return &startTestProducer{err: tt.err}, nil
+					conn := &startTestProducer{err: tt.err}
+					conn.Medias = newReconnectTestProducer().Medias
+					return conn, nil
 				})
 
 				go p.worker(conn, 1)
@@ -465,6 +467,165 @@ func TestStopDuringStartFailureBackoff(t *testing.T) {
 		synctest.Wait()
 		if attempts != 0 || p.state != stateNone || p.conn != nil {
 			t.Fatal("reconnect continued after stop")
+		}
+	})
+}
+
+// trackTestConsumer records the video it gets and can also be a microphone.
+type trackTestConsumer struct {
+	core.Connection
+	packets chan *core.Packet
+}
+
+func (c *trackTestConsumer) Start() error { return nil }
+
+func (c *trackTestConsumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiver) error {
+	sender := core.NewSender(media, track.Codec)
+	sender.Handler = func(packet *core.Packet) { c.packets <- packet }
+	sender.HandleRTP(track)
+	c.Senders = append(c.Senders, sender)
+	return nil
+}
+
+// speakerTestProducer is a camera that records the audio for its speaker.
+type speakerTestProducer struct {
+	*backchannelTestProducer
+	speaker trackTestConsumer
+}
+
+func (p *speakerTestProducer) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) error {
+	return p.speaker.AddTrack(media, codec, track)
+}
+
+func (p *speakerTestProducer) Stop() error {
+	_ = p.speaker.Stop()
+	return p.backchannelTestProducer.Stop()
+}
+
+func TestReconnectWithoutMedias(t *testing.T) {
+	resetTestStreams(t)
+
+	synctest.Test(t, func(t *testing.T) {
+		newCamera := func() *speakerTestProducer {
+			cam := &speakerTestProducer{backchannelTestProducer: newReconnectTestProducer()}
+			cam.Medias = append(cam.Medias, &core.Media{
+				Kind:      core.KindAudio,
+				Direction: core.DirectionSendonly,
+				Codecs:    []*core.Codec{{Name: core.CodecPCMA, ClockRate: 8000}},
+			})
+			cam.speaker.packets = make(chan *core.Packet, 1)
+			return cam
+		}
+		first, failed, second := newCamera(), newCamera(), newCamera()
+		failed.Medias = nil
+
+		conns := []core.Producer{first, failed, second}
+		dials := 0
+		HandleFunc("reconnect", func(string) (core.Producer, error) {
+			dials++
+			return conns[dials-1], nil
+		})
+
+		s := NewStream("reconnect:camera")
+		p := s.producers[0]
+
+		viewer := &trackTestConsumer{packets: make(chan *core.Packet, 1)}
+		viewer.Medias = []*core.Media{{
+			Kind:      core.KindVideo,
+			Direction: core.DirectionSendonly,
+			Codecs:    []*core.Codec{{Name: core.CodecH264, ClockRate: 90000}},
+		}}
+		mic := &trackTestConsumer{}
+		mic.Medias = []*core.Media{{
+			Kind:      core.KindAudio,
+			Direction: core.DirectionRecvonly,
+			Codecs:    []*core.Codec{{Name: core.CodecPCMA, ClockRate: 8000}},
+		}}
+		for _, cons := range []core.Consumer{viewer, mic} {
+			if err := s.AddConsumer(cons); err != nil {
+				t.Fatal(err)
+			}
+		}
+		defer func() {
+			s.RemoveConsumer(viewer)
+			s.RemoveConsumer(mic)
+			// Let a pending reconnect notice that it is obsolete.
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}()
+
+		checkPackets := func(cam *speakerTestProducer) {
+			t.Helper()
+			for _, link := range []struct {
+				name string
+				from *core.Receiver
+				to   chan *core.Packet
+			}{
+				{"viewer", cam.Receivers[0], viewer.packets},
+				{"speaker", mic.Receivers[0], cam.speaker.packets},
+			} {
+				packet := &core.Packet{}
+				link.from.Input(packet)
+				synctest.Wait()
+				select {
+				case got := <-link.to:
+					if got != packet {
+						t.Fatalf("unexpected packet for the %s", link.name)
+					}
+				default:
+					t.Fatalf("no packet for the %s", link.name)
+				}
+			}
+		}
+		stopped := func(cam *speakerTestProducer) bool {
+			select {
+			case <-cam.done:
+				return true
+			default:
+				return false
+			}
+		}
+		checkPackets(first)
+
+		// The camera reboots and doesn't answer the media request at first.
+		time.Sleep(time.Minute)
+		first.done <- struct{}{}
+		synctest.Wait()
+		if dials != 2 || p.Dial() != errReconnecting {
+			t.Fatalf("dials = %d, want a failed second one", dials)
+		}
+		if !stopped(failed) || stopped(first) {
+			t.Fatal("want only the failed connection to be stopped")
+		}
+		if !viewer.Senders[0].HasParent() || !mic.Receivers[0].HasSenders() {
+			t.Fatal("consumers were detached by a failed reconnect")
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if dials != 3 || !p.started() || p.connection() != second || !stopped(first) {
+			t.Fatal("producer was not reconnected")
+		}
+		checkPackets(second)
+	})
+}
+
+func TestReconnectWithOtherCodec(t *testing.T) {
+	resetTestStreams(t)
+
+	synctest.Test(t, func(t *testing.T) {
+		old, replacement := newReconnectTestProducer(), newReconnectTestProducer()
+		replacement.Medias[0].Codecs[0].Name = core.CodecH265
+		HandleFunc("reconnect", func(string) (core.Producer, error) { return replacement, nil })
+
+		p := &Producer{url: "reconnect:camera", conn: old, state: stateStart, workerID: 1}
+		defer func() {
+			p.stopUnused()
+			synctest.Wait()
+		}()
+		p.reconnect(1, 0)
+		if p.connection() != replacement || !p.started() {
+			t.Fatal("source with a new codec was not accepted")
 		}
 	})
 }

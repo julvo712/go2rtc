@@ -46,7 +46,10 @@ type Producer struct {
 
 const SourceTemplate = "{input}"
 
-var errReconnecting = errors.New("producer reconnecting")
+var (
+	errReconnecting = errors.New("producer reconnecting")
+	errNoMedias     = errors.New("producer without medias")
+)
 
 func (p *Producer) started() bool {
 	p.mu.Lock()
@@ -282,6 +285,16 @@ func (p *Producer) reconnect(workerID, retry int) {
 	log.Debug().Msgf("[streams] retry=%d to url=%s", retry, source)
 	conn, err := GetProducer(source)
 
+	// Without medias all consumers would be detached for good. The request can
+	// take a while, so do it before taking the lock.
+	var medias []*core.Media
+	if err == nil {
+		if medias = conn.GetMedias(); len(medias) == 0 {
+			_ = conn.Stop()
+			conn, err = nil, errNoMedias
+		}
+	}
+
 	// The last consumer may have left while the producer lock was released.
 	p.mu.Lock()
 	if p.workerID != workerID {
@@ -315,7 +328,7 @@ func (p *Producer) reconnect(workerID, retry int) {
 	// Otherwise a reconnect may reserve the camera speaker again.
 	p.pruneSenders()
 
-	for _, media := range conn.GetMedias() {
+	for _, media := range medias {
 		switch media.Direction {
 		case core.DirectionRecvonly:
 			for i, receiver := range p.receivers {
