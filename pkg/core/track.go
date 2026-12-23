@@ -29,7 +29,7 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 	r.Input = func(packet *Packet) {
 		r.Bytes += len(packet.Payload)
 		r.Packets++
-		for _, child := range r.childs {
+		for _, child := range r.getChilds() {
 			child.Input(packet)
 		}
 	}
@@ -43,7 +43,7 @@ func (r *Receiver) WriteRTP(packet *rtp.Packet) {
 
 // Deprecated: should be removed
 func (r *Receiver) Senders() []*Sender {
-	if len(r.childs) > 0 {
+	if r.HasSenders() {
 		return []*Sender{{}}
 	} else {
 		return nil
@@ -52,9 +52,7 @@ func (r *Receiver) Senders() []*Sender {
 
 // HasSenders can be called while senders are added and removed.
 func (r *Receiver) HasSenders() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.childs) > 0
+	return len(r.getChilds()) > 0
 }
 
 // Deprecated: should be removed
@@ -196,7 +194,7 @@ func (r *Receiver) MarshalJSON() ([]byte, error) {
 		Bytes:   r.Bytes,
 		Packets: r.Packets,
 	}
-	for _, child := range r.childs {
+	for _, child := range r.getChilds() {
 		v.Childs = append(v.Childs, child.id)
 	}
 	return json.Marshal(v)

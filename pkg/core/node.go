@@ -51,22 +51,32 @@ func (n *Node) RemoveChild(child *Node) {
 	n.mu.Lock()
 	for i, ch := range n.childs {
 		if ch == child {
-			n.childs = append(n.childs[:i], n.childs[i+1:]...)
+			// new slice, the old one can be in use by getChilds callers
+			childs := make([]*Node, 0, len(n.childs)-1)
+			childs = append(childs, n.childs[:i]...)
+			n.childs = append(childs, n.childs[i+1:]...)
 			break
 		}
 	}
 	n.mu.Unlock()
 }
 
+// getChilds returns a slice that is safe to iterate without the lock.
+func (n *Node) getChilds() []*Node {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.childs
+}
+
 func (n *Node) Close() {
 	if parent := n.parent; parent != nil {
 		parent.RemoveChild(n)
 
-		if len(parent.childs) == 0 {
+		if len(parent.getChilds()) == 0 {
 			parent.Close()
 		}
 	} else {
-		for _, childs := range n.childs {
+		for _, childs := range n.getChilds() {
 			childs.Close()
 		}
 	}
