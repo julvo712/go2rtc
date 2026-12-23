@@ -25,15 +25,7 @@ func TestUnmuteDeadline(t *testing.T) {
 	cam, c, _ := dialFakeCamera(t, bin)
 	c.backchannelReady = true
 
-	hang := make(chan struct{})
-	t.Cleanup(func() {
-		select {
-		case <-hang:
-		default:
-			close(hang)
-		}
-	})
-	cam.hang.Store(&hang)
+	resume := cam.stall(t)
 
 	done := make(chan error, 1)
 	go func() {
@@ -49,9 +41,134 @@ func TestUnmuteDeadline(t *testing.T) {
 	eventually(t, func() bool { return len(pids()) == 1 }, "encoder not started")
 
 	// the connection is still usable
-	close(hang)
+	resume()
 	_, err := c.hap.GetFirstAccessory()
 	require.NoError(t, err)
+}
+
+func TestMediasDeadline(t *testing.T) {
+	cam, c, _ := dialFakeCamera(t, "")
+	c.Medias = nil
+	resume := cam.stall(t)
+
+	done := make(chan []*core.Media, 1)
+	go func() { done <- c.GetMedias() }()
+	select {
+	case medias := <-done:
+		require.Empty(t, medias)
+	case <-time.After(core.ConnDeadline + 2*time.Second):
+		require.Fail(t, "GetMedias is blocked by the camera")
+	}
+
+	// streams asks again for every media of a consumer, this must neither wait
+	// nor read the late answer
+	start := time.Now()
+	require.Empty(t, c.GetMedias())
+	resume()
+	time.Sleep(100 * time.Millisecond)
+	require.Empty(t, c.GetMedias())
+	require.Less(t, time.Since(start), time.Second)
+
+	stopped := make(chan struct{})
+	go func() {
+		_ = c.Stop()
+		close(stopped)
+	}()
+	waitDone(t, stopped)
+}
+
+func TestMediasDeadlineReset(t *testing.T) {
+	_, c, _ := dialFakeCamera(t, "") // calls GetMedias
+	time.Sleep(core.ConnDeadline + 500*time.Millisecond)
+	_, err := c.hap.GetFirstAccessory()
+	require.NoError(t, err)
+}
+
+func TestMicLeavesDuringUnmute(t *testing.T) {
+	t.Run("late", func(t *testing.T) {
+		bin, pids := fakeFFmpeg(t, "exec sleep 100")
+		cam, c, _ := dialFakeCamera(t, bin)
+		c.backchannelReady = true
+
+		media, codec, current := micTrack(core.CodecOpus)
+		require.NoError(t, c.AddTrack(media, codec, current))
+
+		resume := cam.stall(t)
+		media, codec, gone := micTrack(core.CodecOpus)
+		done := make(chan error, 1)
+		go func() { done <- c.AddTrack(media, codec, gone) }()
+		eventually(t, func() bool { return cam.hanging.Load() == 1 }, "no unmute")
+		gone.Close()
+		resume()
+
+		require.Error(t, <-done)
+		require.False(t, gone.HasSenders())
+		require.True(t, current.HasSenders())
+		require.Len(t, c.Senders, 1)
+		require.Len(t, pids(), 1)
+		require.True(t, pidExists(pids()[0]))
+	})
+
+	t.Run("deferred", func(t *testing.T) {
+		bin, pids := fakeFFmpeg(t, "exec sleep 100")
+		cam, c, _ := dialFakeCamera(t, bin)
+
+		media, codec, gone := micTrack(core.CodecOpus)
+		require.NoError(t, c.AddTrack(media, codec, gone))
+
+		resume := cam.stall(t)
+		done := make(chan struct{})
+		go func() {
+			c.startDeferredBackchannel()
+			close(done)
+		}()
+		eventually(t, func() bool { return cam.hanging.Load() == 1 }, "no unmute")
+		gone.Close()
+		resume()
+
+		waitDone(t, done)
+		require.False(t, gone.HasSenders())
+		require.Empty(t, c.Senders)
+		require.Empty(t, pids())
+
+		// the next mic is not affected
+		media, codec, next := micTrack(core.CodecOpus)
+		require.NoError(t, c.AddTrack(media, codec, next))
+		require.True(t, next.HasSenders())
+		require.Len(t, c.Senders, 1)
+	})
+}
+
+// the mic can also leave after the unmute, while the previous one is stopped
+func TestMicLeavesDuringReplace(t *testing.T) {
+	bin, pids := fakeFFmpeg(t, "exec sleep 100")
+	c, _ := testClient(t, bin)
+
+	busy, release := make(chan struct{}), make(chan struct{})
+	media, codec, old := micTrack(core.CodecOpus)
+	sender := core.NewSender(media, codec)
+	sender.Handler = func(*rtp.Packet) {
+		close(busy)
+		<-release
+	}
+	sender.HandleRTP(old)
+	c.backchannelSender, c.Senders = sender, []*core.Sender{sender}
+	old.WriteRTP(opusPacket())
+	<-busy
+
+	media, codec, gone := micTrack(core.CodecOpus)
+	done := make(chan error, 1)
+	go func() { done <- c.AddTrack(media, codec, gone) }()
+	eventually(t, func() bool { return sender.State() == "closed" }, "previous mic not stopped")
+	gone.Close()
+	close(release)
+
+	require.Error(t, <-done)
+	require.False(t, gone.HasSenders())
+	require.Empty(t, c.Senders)
+	for _, pid := range pids() {
+		require.False(t, pidExists(pid), "encoder still runs")
+	}
 }
 
 // fakeBoth is the encoder of the mic or the decoder of the camera audio.

@@ -123,6 +123,16 @@ type fakeCamera struct {
 	acc     *hap.Accessory
 	session *srtp.Session                 // audio from the camera
 	hang    atomic.Pointer[chan struct{}] // no answers until closed
+	hanging atomic.Int32                  // requests that had to wait for hang
+}
+
+// stall stops the answers until the returned func is called.
+func (f *fakeCamera) stall(t *testing.T) (resume func()) {
+	hang := make(chan struct{})
+	resume = sync.OnceFunc(func() { close(hang) })
+	t.Cleanup(resume)
+	f.hang.Store(&hang)
+	return
 }
 
 func (f *fakeCamera) GetPair(string) []byte              { return nil }
@@ -131,6 +141,7 @@ func (f *fakeCamera) DelPair(string)                     {}
 func (f *fakeCamera) GetImage(net.Conn, int, int) []byte { return nil }
 func (f *fakeCamera) GetAccessories(net.Conn) []*hap.Accessory {
 	if hang := f.hang.Load(); hang != nil {
+		f.hanging.Add(1)
 		<-*hang
 	}
 	return []*hap.Accessory{f.acc}
