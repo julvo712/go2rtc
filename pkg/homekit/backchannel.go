@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -53,6 +54,8 @@ type backchannelPipeline struct {
 	done      chan struct{}
 	lastStart time.Time
 
+	errors logLimiter // only used by the run goroutine
+
 	// state of the running encoder, only used by the run goroutine
 	proc       *ffmpegProc
 	readerDone chan struct{}
@@ -64,41 +67,50 @@ type backchannelPipeline struct {
 	seq        uint16
 }
 
-// cachedELDEncoder is the result of findELDEncoder(), cached after first probe
-// to avoid spawning 3+ ffmpeg test processes on every backchannel start.
-var (
-	cachedELDEncoder     string
-	cachedELDEncoderOnce sync.Once
-)
+// eldEncoder is an ffmpeg binary with libfdk_aac and its supported options.
+type eldEncoder struct {
+	bin         string
+	frameLength bool
+	eldSbr      bool
+}
 
-// cachedELDOptions caches probe results for -frame_length and -eld_sbr
-var (
-	cachedFrameLength bool
-	cachedEldSbr      bool
-	cachedOptionsOnce sync.Once
-)
+// eldProber finds the ffmpeg binary and its options with short test runs. Only
+// successes are cached, because a run can also fail for lack of resources.
+type eldProber struct {
+	bins []string
 
-func findELDEncoder() string {
-	cachedELDEncoderOnce.Do(func() {
-		for _, bin := range []string{
-			"/usr/local/bin/ffmpeg-homebridge",
-			"/usr/local/bin/ffmpeg-fdk",
-			"ffmpeg-fdk",
-			"ffmpeg",
-		} {
-			testCmd := exec.Command(bin,
-				"-hide_banner", "-loglevel", "error",
-				"-f", "lavfi", "-i", "sine=frequency=440:duration=0.1",
-				"-c:a", "libfdk_aac", "-profile:a", "aac_eld",
-				"-ar", "16000", "-ac", "1",
-				"-f", "latm", os.DevNull)
-			if err := testCmd.Run(); err == nil {
-				cachedELDEncoder = bin
-				return
-			}
+	mu     sync.Mutex
+	cached eldEncoder
+}
+
+var defaultELDProber = &eldProber{bins: []string{
+	"/usr/local/bin/ffmpeg-homebridge",
+	"/usr/local/bin/ffmpeg-fdk",
+	"ffmpeg-fdk",
+	"ffmpeg",
+}}
+
+func probeELDEncoder() (*eldEncoder, error) {
+	return defaultELDProber.probe()
+}
+
+func (p *eldProber) probe() (*eldEncoder, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	c := &p.cached
+	if c.bin == "" {
+		i := slices.IndexFunc(p.bins, func(bin string) bool { return testELDOption(bin) })
+		if i < 0 {
+			return nil, errors.New("no ffmpeg with libfdk_aac found")
 		}
-	})
-	return cachedELDEncoder
+		c.bin = p.bins[i]
+	}
+	c.frameLength = c.frameLength || testELDOption(c.bin, "-frame_length", "480")
+	c.eldSbr = c.eldSbr || testELDOption(c.bin, "-eld_sbr", "1")
+
+	encoder := *c
+	return &encoder, nil
 }
 
 // testELDOption tests if an ffmpeg binary supports a specific libfdk_aac option.
@@ -113,31 +125,6 @@ func testELDOption(bin string, extraArgs ...string) bool {
 
 	testCmd := exec.Command(bin, args...)
 	return testCmd.Run() == nil
-}
-
-// probeELDOptions probes -frame_length 480 and -eld_sbr 1 support once and caches.
-func probeELDOptions(bin string) (frameLength, eldSbr bool) {
-	cachedOptionsOnce.Do(func() {
-		cachedFrameLength = testELDOption(bin, "-frame_length", "480")
-		cachedEldSbr = testELDOption(bin, "-eld_sbr", "1")
-	})
-	return cachedFrameLength, cachedEldSbr
-}
-
-// eldEncoder is an ffmpeg binary with libfdk_aac and its supported options.
-type eldEncoder struct {
-	bin         string
-	frameLength bool
-	eldSbr      bool
-}
-
-func probeELDEncoder() (*eldEncoder, error) {
-	bin := findELDEncoder()
-	if bin == "" {
-		return nil, errors.New("no ffmpeg with libfdk_aac found")
-	}
-	frameLength, eldSbr := probeELDOptions(bin)
-	return &eldEncoder{bin: bin, frameLength: frameLength, eldSbr: eldSbr}, nil
 }
 
 // step returns the samples per AAC-ELD frame. They do not depend on the rate.
@@ -243,7 +230,7 @@ func (p *backchannelPipeline) run() {
 			p.queue = nil
 
 		case <-exited:
-			log.Printf("[backchannel] encoder exited unexpectedly: %v", p.proc.err)
+			p.errors.Printf("[backchannel] encoder exited unexpectedly: %v", p.proc.err)
 			p.stopEncoder()
 
 		case <-idle.C:
@@ -269,7 +256,7 @@ func (p *backchannelPipeline) handlePacket(packet *rtp.Packet) {
 			return
 		}
 		if err := p.startEncoder(); err != nil {
-			log.Printf("[backchannel] encoder start failed: %v", err)
+			p.errors.Printf("[backchannel] encoder start failed: %v", err)
 			return
 		}
 	}

@@ -2,13 +2,17 @@ package homekit
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeDecoder sends an Opus packet every 10 ms to the port of the last
+// fakeDecoder sends an Opus packet every 20 ms to the port of the last
 // argument, with a different first sequence number and timestamp on every start.
 // Bash splits a packet at a newline byte. The range of i has none in the high
 // bytes, so this only drops single packets.
@@ -32,7 +36,7 @@ while :; do
   printf "$(printf "\\\\x80\\\\x61\\\\x%02x\\\\x%02x\\\\x%02x\\\\x%02x\\\\x%02x\\\\x%02x\\\\x00\\\\x00\\\\x00\\\\x07\\\\xfc" \
     $((i>>8&255)) $((i&255)) $((i*960>>24&255)) $((i*960>>16&255)) $((i*960>>8&255)) $((i*960&255)))" >&3
   i=$((i+1))
-  sleep 0.01
+  sleep 0.02
 done' "${url##*:}"`
 
 var testForwardTiming = forwardTiming{
@@ -117,14 +121,21 @@ func requireContinuous(t *testing.T, headers []rtp.Header) {
 // fakeCamera is a HomeKit accessory that accepts every stream request.
 type fakeCamera struct {
 	acc     *hap.Accessory
-	session *srtp.Session // audio from the camera
+	session *srtp.Session                 // audio from the camera
+	hang    atomic.Pointer[chan struct{}] // no answers until closed
 }
 
-func (f *fakeCamera) GetPair(string) []byte                    { return nil }
-func (f *fakeCamera) AddPair(string, []byte, byte)             {}
-func (f *fakeCamera) DelPair(string)                           {}
-func (f *fakeCamera) GetImage(net.Conn, int, int) []byte       { return nil }
-func (f *fakeCamera) GetAccessories(net.Conn) []*hap.Accessory { return []*hap.Accessory{f.acc} }
+func (f *fakeCamera) GetPair(string) []byte              { return nil }
+func (f *fakeCamera) AddPair(string, []byte, byte)       {}
+func (f *fakeCamera) DelPair(string)                     {}
+func (f *fakeCamera) GetImage(net.Conn, int, int) []byte { return nil }
+func (f *fakeCamera) GetAccessories(net.Conn) []*hap.Accessory {
+	if hang := f.hang.Load(); hang != nil {
+		<-*hang
+	}
+	return []*hap.Accessory{f.acc}
+}
+
 func (f *fakeCamera) GetCharacteristic(_ net.Conn, _ uint8, iid uint64) any {
 	return f.acc.GetCharacterByID(iid).Value
 }
@@ -176,9 +187,14 @@ func (f *fakeCamera) serve(ln net.Listener) {
 // dialCamera returns a producer before Start() and a func that sends an audio
 // packet from the camera, once Start() is running.
 func dialCamera(t *testing.T, bin string) (c *Client, send func(packet *rtp.Packet)) {
+	_, c, send = dialFakeCamera(t, bin)
+	return
+}
+
+func dialFakeCamera(t *testing.T, bin string) (cam *fakeCamera, c *Client, send func(packet *rtp.Packet)) {
 	t.Setenv("TMPDIR", t.TempDir())
 
-	cam := &fakeCamera{
+	cam = &fakeCamera{
 		acc:     camera.NewAccessory("test", "test", "test", "test", "1.0"),
 		session: &srtp.Session{PayloadType: 110, RTCPInterval: time.Hour, Local: &srtp.Endpoint{SSRC: 2}},
 	}
@@ -210,7 +226,7 @@ func dialCamera(t *testing.T, bin string) (c *Client, send func(packet *rtp.Pack
 
 	camServer := srtp.NewServer("127.0.0.1:0")
 	var once sync.Once
-	return c, func(packet *rtp.Packet) {
+	return cam, c, func(packet *rtp.Packet) {
 		if server.GetSession(2) == nil {
 			return // not started yet
 		}
@@ -327,6 +343,26 @@ func TestForwardRestartsAfterExit0(t *testing.T) {
 	feed(t, c.handleAudio)
 	eventually(t, func() bool { return len(pids()) >= 10 }, "gave up")
 	require.GreaterOrEqual(t, time.Since(begin), 9*testForwardTiming.retry)
+}
+
+func TestForwardStartFailureLogged(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	c := forwardClient(t, "ffmpeg")
+	var probes atomic.Int32
+	c.probeEncoder = func() (*eldEncoder, error) {
+		probes.Add(1)
+		return nil, errors.New("test")
+	}
+	addViewer(getTrack(t, c, audioRecv, opusCodec()))
+	stop := feed(t, c.handleAudio)
+	eventually(t, func() bool { return probes.Load() > 5 }, "no retries")
+
+	stop()
+	_ = c.Stop()
+	require.Equal(t, 1, strings.Count(buf.String(), "start failed: test"))
 }
 
 func TestForwardContinuousAfterRestart(t *testing.T) {

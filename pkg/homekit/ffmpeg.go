@@ -2,6 +2,7 @@ package homekit
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -12,6 +13,27 @@ import (
 // audioIdleTimeout - time without input after which an ffmpeg process is
 // stopped. The next packet starts it again.
 const audioIdleTimeout = 60 * time.Second
+
+// logLimiter is for errors that repeat with every retry: the same message is
+// only logged once per minute.
+type logLimiter struct {
+	last string
+	time time.Time
+}
+
+func (l *logLimiter) Printf(format string, args ...any) {
+	if msg := fmt.Sprintf(format, args...); l.allow(time.Now(), msg) {
+		log.Print(msg)
+	}
+}
+
+func (l *logLimiter) allow(now time.Time, msg string) bool {
+	if msg == l.last && now.Sub(l.time) < time.Minute {
+		return false
+	}
+	l.last, l.time = msg, now
+	return true
+}
 
 // ffmpegProc is a running ffmpeg process. It is always reaped, also when it
 // exits on its own. Close has to be called in any case to release stdout.
@@ -74,9 +96,6 @@ func (p *ffmpegProc) Close() {
 }
 
 func drainStderr(name string, stderr io.Reader) {
-	if stderr == nil {
-		return
-	}
 	scanner := bufio.NewScanner(stderr)
 	for scanner.Scan() {
 		log.Printf("[%s] ffmpeg: %s", name, scanner.Text())

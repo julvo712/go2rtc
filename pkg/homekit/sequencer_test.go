@@ -193,7 +193,8 @@ func TestSequencerFollow(t *testing.T) {
 		{20*time.Second + 2, 1 << 31, 961920},               // jump
 		{20*time.Second + 20*time.Millisecond, 960, 962880}, // goes on
 	} {
-		seq, ts := s.Follow(begin.Add(tc.at), tc.step)
+		seq, ts, ok := s.Follow(begin.Add(tc.at), tc.step)
+		require.True(t, ok)
 		require.Equal(t, uint16(i), seq)
 		require.Equal(t, tc.ts, ts, "packet %d", i)
 	}
@@ -212,10 +213,81 @@ func TestSequencerFollowLeadBounded(t *testing.T) {
 			if j == 0 {
 				step = 0
 			}
-			_, ts = s.Follow(now, step)
+			var ok bool
+			_, ts, ok = s.Follow(now, step)
+			require.True(t, ok)
 		}
 		lead := time.Duration(ts)*time.Second/48000 - now.Sub(begin)
 		require.LessOrEqual(t, lead, 500*time.Millisecond)
 		now = now.Add(time.Second)
 	}
+}
+
+func TestSequencerFollowFastSource(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		every time.Duration
+		step  func(i int) uint32
+	}{
+		{"clock 1% fast", 19800 * time.Microsecond, func(int) uint32 { return 960 }},
+		{"forward jumps", 20 * time.Millisecond, func(i int) uint32 {
+			if i%50 == 0 {
+				return 40000
+			}
+			return 960
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRTPSequencer(960, 48000)
+			begin := time.Now()
+			now := begin
+
+			var last uint32
+			var seqs uint16
+			dropped := 0
+			const packets = 50000
+			for i := 1; i <= packets; i++ {
+				seq, ts, ok := s.Follow(now, tc.step(i))
+				lead := time.Duration(ts)*time.Second/48000 - now.Sub(begin)
+				require.LessOrEqual(t, lead, time.Second, "packet %d", i)
+				now = now.Add(tc.every)
+				if !ok {
+					dropped++
+					continue
+				}
+				require.Equal(t, seqs, seq, "gap in the sequence")
+				seqs++
+				if last != 0 {
+					require.GreaterOrEqual(t, ts-last, uint32(960))
+				}
+				last = ts
+			}
+			require.Less(t, dropped, packets/90, "more than the drift")
+		})
+	}
+}
+
+func TestSequencerFollowKeepsBursts(t *testing.T) {
+	s := newRTPSequencer(960, 48000)
+	now := time.Now()
+
+	// a stall of 900 ms, then everything at once
+	for i := 0; i < 2000; i++ {
+		for j := 0; j < 45; j++ {
+			_, _, ok := s.Follow(now, 960)
+			require.True(t, ok)
+		}
+		now = now.Add(900 * time.Millisecond)
+	}
+}
+
+func TestSequencerSetStep(t *testing.T) {
+	s := newRTPSequencer(512, 16000)
+	now := time.Now()
+	s.Next(now)
+	_, ts := s.Next(now)
+	require.Equal(t, uint32(512), ts)
+	s.SetStep(480)
+	_, ts = s.Next(now)
+	require.Equal(t, uint32(512+480), ts)
 }

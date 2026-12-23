@@ -127,3 +127,13 @@ func TestFFmpegStartError(t *testing.T) {
 	_, err := startFFmpeg("test", filepath.Join(t.TempDir(), "missing"), nil)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
+
+func TestLogLimiter(t *testing.T) {
+	var l logLimiter
+	begin := time.Now()
+	require.True(t, l.allow(begin, "a"))
+	require.False(t, l.allow(begin.Add(59*time.Second), "a"))
+	require.True(t, l.allow(begin.Add(time.Minute), "a"))
+	require.True(t, l.allow(begin.Add(61*time.Second), "b"))
+	require.True(t, l.allow(begin.Add(62*time.Second), "a"))
+}

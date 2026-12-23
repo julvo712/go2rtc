@@ -116,7 +116,7 @@ func (c *Client) GetMedias() []*core.Media {
 	c.SDP = fmt.Sprintf("%+v\n%+v", c.videoConfig, c.audioConfig)
 
 	// Recvonly audio: camera's native codecs (ELD) plus Opus for transcoded output.
-	// If a consumer only speaks Opus (e.g. WebRTC), we transcode ELD→Opus in Start().
+	// If a consumer only speaks Opus (e.g. WebRTC), handleAudio transcodes ELD→Opus.
 	recvAudio := audioToMedia(c.audioConfig.Codecs, core.DirectionRecvonly)
 	recvAudio.Codecs = append(recvAudio.Codecs, &core.Codec{
 		Name:      core.CodecOpus,
@@ -190,7 +190,13 @@ func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Rece
 // unmuteSpeaker sets the Speaker service's Mute characteristic to false.
 // HomeKit cameras may default to muted; without this the camera ignores
 // incoming audio even though SRTP packets are delivered correctly.
+//
+// The deadline is for all requests together: the stream's producer is locked
+// meanwhile, so a dead camera would also block its reconnect.
 func (c *Client) unmuteSpeaker() {
+	_ = c.hap.Conn.SetDeadline(time.Now().Add(core.ConnDeadline))
+	defer c.hap.Conn.SetDeadline(time.Time{})
+
 	acc, err := c.hap.GetFirstAccessory()
 	if err != nil {
 		log.Printf("[homekit] unmute: failed to get accessory: %v", err)
@@ -331,6 +337,8 @@ func (c *Client) writeBackchannel(packet *rtp.Packet) {
 func (c *Client) backchannelSequencer(step uint32) *rtpSequencer {
 	if c.sequencer == nil {
 		c.sequencer = newRTPSequencer(step, c.audioSampleRate())
+	} else {
+		c.sequencer.SetStep(step) // the frame size can differ between two mics
 	}
 	return c.sequencer
 }
@@ -504,14 +512,18 @@ func (c *Client) Stop() error {
 		forwardAudio.Close()
 	}
 
-	// close the connection first, it unblocks a camera request that is made
-	// with backchannelMu held
-	err := c.Connection.Stop()
+	// Close the connection first, it unblocks a camera request that Start makes
+	// with backchannelMu held. It can't help a request from AddTrack: streams
+	// calls AddTrack and Stop with the same lock, only the deadline ends it.
+	err := c.hap.Close()
 
 	c.backchannelMu.Lock()
 	c.backchannelStopped = true
 	c.stopBackchannel()
 	c.backchannelMu.Unlock()
+
+	// after the backchannel, because Start can still change Senders before
+	_ = c.Connection.Stop()
 
 	c.audioMu.Lock()
 	if c.sessionsAdded {
@@ -562,8 +574,13 @@ func (c *Client) srtpEndpoint() *srtp.Endpoint {
 	}
 }
 
+const timekeeperRate = 16000
+
+func timekeeperSamples(elapsed time.Duration) time.Duration {
+	return elapsed / (time.Second / timekeeperRate) // elapsed*rate overflows after 6 days
+}
+
 func timekeeper(handler core.HandlerFunc) core.HandlerFunc {
-	const sampleRate = 16000
 	const sampleSize = 480
 
 	var send time.Duration
@@ -573,8 +590,7 @@ func timekeeper(handler core.HandlerFunc) core.HandlerFunc {
 		now := time.Now()
 
 		if send != 0 {
-			elapsed := now.Sub(firstTime) * sampleRate / time.Second
-			if send+sampleSize > elapsed {
+			if send+sampleSize > timekeeperSamples(now.Sub(firstTime)) {
 				return // drop overflow frame
 			}
 		} else {

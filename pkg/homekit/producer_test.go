@@ -1,0 +1,156 @@
+package homekit
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/pion/rtp"
+	"github.com/stretchr/testify/require"
+)
+
+func TestTimekeeperSamples(t *testing.T) {
+	const day = 24 * time.Hour
+	require.Equal(t, time.Duration(0), timekeeperSamples(62499*time.Nanosecond))
+	require.Equal(t, time.Duration(480), timekeeperSamples(30*time.Millisecond))
+	for _, days := range []time.Duration{6, 7, 8, 30, 3650} {
+		require.Equal(t, days*86400*16000+480, timekeeperSamples(days*day+30*time.Millisecond), "%d days", days)
+	}
+}
+
+func TestUnmuteDeadline(t *testing.T) {
+	bin, pids := fakeFFmpeg(t, "exec sleep 100")
+	cam, c, _ := dialFakeCamera(t, bin)
+	c.backchannelReady = true
+
+	hang := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-hang:
+		default:
+			close(hang)
+		}
+	})
+	cam.hang.Store(&hang)
+
+	done := make(chan error, 1)
+	go func() {
+		media, codec, track := micTrack(core.CodecOpus)
+		done <- c.AddTrack(media, codec, track)
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(core.ConnDeadline + 2*time.Second):
+		require.Fail(t, "AddTrack is blocked by the camera")
+	}
+	eventually(t, func() bool { return len(pids()) == 1 }, "encoder not started")
+
+	// the connection is still usable
+	close(hang)
+	_, err := c.hap.GetFirstAccessory()
+	require.NoError(t, err)
+}
+
+// fakeBoth is the encoder of the mic or the decoder of the camera audio.
+const fakeBoth = `case "$*" in *pipe:1) ` + fakeEncoder + `;; esac
+` + fakeDecoder
+
+func micPackets(c *Client) uint16 {
+	c.backchannelMu.Lock()
+	defer c.backchannelMu.Unlock()
+	if c.sequencer == nil {
+		return 0
+	}
+	c.sequencer.mu.Lock()
+	defer c.sequencer.mu.Unlock()
+	return c.sequencer.seq
+}
+
+// same order of calls as the reconnect of the streams module
+func TestReconnectMovesConsumers(t *testing.T) {
+	oldBin, oldPids := fakeFFmpeg(t, fakeBoth)
+	c1, send1 := dialCamera(t, oldBin)
+	oldDir := os.TempDir()
+
+	track1 := getTrack(t, c1, audioRecv, opusCodec())
+	viewer, rec := addViewer(track1)
+	media, codec, mic := micTrack(core.CodecOpus)
+	require.NoError(t, c1.AddTrack(media, codec, mic))
+	start(c1)
+	feed(t, send1)
+	eventually(t, func() bool { return len(rec.headers()) > 5 }, "no packets from the old camera")
+	eventually(t, func() bool { return micPackets(c1) > 5 }, "no packets to the old camera")
+	require.Len(t, oldPids(), 2)
+
+	newBin, newPids := fakeFFmpeg(t, fakeBoth)
+	c2, send2 := dialCamera(t, newBin)
+	track2 := getTrack(t, c2, audioRecv, opusCodec())
+	track1.Replace(track2)
+	require.NoError(t, c2.AddTrack(media, codec, mic))
+	_ = c1.Stop()
+
+	require.Len(t, oldPids(), 2)
+	for _, pid := range oldPids() {
+		require.False(t, pidExists(pid), "ffmpeg of the old camera still runs")
+	}
+	files, err := filepath.Glob(filepath.Join(oldDir, "go2rtc-*"))
+	require.NoError(t, err)
+	require.Empty(t, files)
+	require.Empty(t, newPids(), "started before the camera")
+
+	before := len(rec.headers())
+	start(c2)
+	feed(t, send2)
+	eventually(t, func() bool { return len(rec.headers()) > before+5 }, "no packets from the new camera")
+	eventually(t, func() bool { return micPackets(c2) > 5 }, "no packets to the new camera")
+	require.Len(t, newPids(), 2)
+	require.Equal(t, "connected", viewer.State())
+	require.True(t, mic.HasSenders())
+	require.Len(t, oldPids(), 2)
+}
+
+func TestStopDuringStart(t *testing.T) {
+	bin, pids := fakeFFmpeg(t, "exec sleep 100")
+
+	var clients []*Client
+	var sends []func(*rtp.Packet)
+	for i := 0; i < 10; i++ {
+		c, send := dialCamera(t, bin)
+		addViewer(getTrack(t, c, audioRecv, opusCodec()))
+		media, codec, mic := micTrack(core.CodecOpus)
+		require.NoError(t, c.AddTrack(media, codec, mic))
+		clients, sends = append(clients, c), append(sends, send)
+	}
+
+	var started []<-chan error
+	for i, c := range clients {
+		feed(t, sends[i])
+		started = append(started, start(c))
+		time.Sleep(time.Duration(i) * 3 * time.Millisecond)
+		_ = c.Stop()
+	}
+
+	timeout := time.After(core.ConnDeadline + 2*time.Second)
+	for i, done := range started {
+		select {
+		case <-done:
+		case <-timeout:
+			require.Fail(t, "Start still runs", "client %d", i)
+		}
+	}
+
+	t.Logf("%d ffmpeg processes were started", len(pids()))
+	for _, pid := range pids() {
+		require.False(t, pidExists(pid), "ffmpeg still runs")
+	}
+	files, err := filepath.Glob(filepath.Join(os.TempDir(), "go2rtc-*"))
+	require.NoError(t, err)
+	require.Empty(t, files)
+	for _, c := range clients {
+		require.Nil(t, c.srtp.GetSession(2), "audio session left")
+		require.Nil(t, c.srtp.GetSession(3), "video session left")
+	}
+}

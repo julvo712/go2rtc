@@ -46,6 +46,7 @@ type forwardAudioPipeline struct {
 	ssrc      uint32
 
 	// only used by the run goroutine
+	errors     logLimiter
 	lastStart  time.Time
 	proc       *ffmpegProc
 	readerDone chan struct{}
@@ -112,7 +113,7 @@ func (p *forwardAudioPipeline) run() {
 
 		case <-exited:
 			// also with exit code 0, the next packet starts it again
-			log.Printf("[forward-audio] ffmpeg exited unexpectedly: %v", p.proc.err)
+			p.errors.Printf("[forward-audio] ffmpeg exited unexpectedly: %v", p.proc.err)
 			p.stopFFmpeg()
 
 		case <-idle.C:
@@ -131,7 +132,7 @@ func (p *forwardAudioPipeline) handlePacket(packet *rtp.Packet) {
 			return
 		}
 		if err := p.startFFmpeg(); err != nil {
-			log.Printf("[forward-audio] ffmpeg start failed: %v", err)
+			p.errors.Printf("[forward-audio] ffmpeg start failed: %v", err)
 			return
 		}
 	}
@@ -241,7 +242,10 @@ func (p *forwardAudioPipeline) readOpus(conn *net.UDPConn) {
 		last = packet.Timestamp
 		first = false
 
-		packet.SequenceNumber, packet.Timestamp = p.sequencer.Follow(time.Now(), step)
+		var ok bool
+		if packet.SequenceNumber, packet.Timestamp, ok = p.sequencer.Follow(time.Now(), step); !ok {
+			continue
+		}
 		packet.SSRC = p.ssrc
 		p.write(&packet)
 	}

@@ -453,3 +453,34 @@ func TestExtractAACWithMuxConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestProbeCachesOnlySuccess(t *testing.T) {
+	broken := filepath.Join(t.TempDir(), "broken")
+	noOptions := filepath.Join(t.TempDir(), "no-options")
+	bin, pids := fakeFFmpeg(t, fmt.Sprintf(`[ -e '%s' ] && exit 1
+case "$*" in *frame_length*|*eld_sbr*) [ -e '%s' ] && exit 1;; esac
+exit 0`, broken, noOptions))
+	prober := &eldProber{bins: []string{"/nonexistent/ffmpeg", bin}}
+
+	require.NoError(t, os.WriteFile(broken, nil, 0o600))
+	_, err := prober.probe()
+	require.Error(t, err)
+	require.NoError(t, os.Remove(broken))
+
+	require.NoError(t, os.WriteFile(noOptions, nil, 0o600))
+	encoder, err := prober.probe()
+	require.NoError(t, err)
+	require.Equal(t, &eldEncoder{bin: bin}, encoder)
+	require.NoError(t, os.Remove(noOptions))
+
+	want := &eldEncoder{bin: bin, frameLength: true, eldSbr: true}
+	encoder, err = prober.probe()
+	require.NoError(t, err)
+	require.Equal(t, want, encoder)
+
+	n := len(pids())
+	encoder, err = prober.probe()
+	require.NoError(t, err)
+	require.Equal(t, want, encoder)
+	require.Len(t, pids(), n, "success is not cached")
+}
