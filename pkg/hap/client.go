@@ -43,8 +43,9 @@ type Client struct {
 	Conn   net.Conn
 	reader *bufio.Reader
 
-	res chan *http.Response
-	err error
+	res  chan *http.Response
+	done chan struct{}
+	err  error
 }
 
 func Dial(rawURL string) (*Client, error) {
@@ -272,8 +273,15 @@ func (c *Client) StartEventsReader() {
 	// must exist before the first request, otherwise Do reads from the conn
 	// concurrently with eventsReader
 	c.res = make(chan *http.Response, 1)
+	c.done = make(chan struct{})
 
 	go c.eventsReader()
+}
+
+// Done is closed when the events reader ends, so the connection is dead.
+// Returns nil (blocks forever in select) before StartEventsReader.
+func (c *Client) Done() <-chan struct{} {
+	return c.done
 }
 
 // SubscribeEvent asks the accessory to push EVENT notifications for the
@@ -349,6 +357,7 @@ func (c *Client) eventsReader() {
 	}
 
 	close(c.res)
+	close(c.done)
 }
 
 func (c *Client) GetAccessories() ([]*Accessory, error) {

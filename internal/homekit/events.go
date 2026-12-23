@@ -113,6 +113,12 @@ type doorbell struct {
 	webhook string
 	delays  []time.Duration
 
+	// overridable in tests
+	setupTimeout  time.Duration
+	pingInterval  time.Duration
+	pingTimeout   time.Duration
+	initialWindow time.Duration
+
 	mu           sync.Mutex
 	started      time.Time
 	connected    bool
@@ -127,7 +133,12 @@ func newDoorbell(name, stream, webhook string) *doorbell {
 		stream:  stream,
 		webhook: webhook,
 		delays:  webhookDelays,
-		started: time.Now(),
+
+		setupTimeout:  setupTimeout,
+		pingInterval:  pingInterval,
+		pingTimeout:   pingTimeout,
+		initialWindow: initialStateWindow,
+		started:       time.Now(),
 	}
 }
 
@@ -213,7 +224,7 @@ func (d *doorbell) run() error {
 	defer client.Close()
 
 	// a silent accessory must not hang the listener before the first ping
-	if err = client.Conn.SetReadDeadline(time.Now().Add(setupTimeout)); err != nil {
+	if err = client.Conn.SetReadDeadline(time.Now().Add(d.setupTimeout)); err != nil {
 		return err
 	}
 
@@ -239,6 +250,11 @@ func (d *doorbell) run() error {
 		d.handleEvent(iid, body, time.Now())
 	}
 
+	// a stale value would make the initial state of this connection a press
+	d.mu.Lock()
+	d.subscribedAt = time.Time{}
+	d.mu.Unlock()
+
 	// demuxes events from regular responses on the encrypted connection
 	client.StartEventsReader()
 
@@ -261,26 +277,34 @@ func (d *doorbell) run() error {
 
 	// keepalive detects dead connections faster than TCP timeouts
 	id := fmt.Sprintf("%d.%d", hap.DeviceAID, iid)
-	ticker := time.NewTicker(pingInterval)
+	ticker := time.NewTicker(d.pingInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		if err = client.Ping(id, pingTimeout); err != nil {
+	for {
+		select {
+		case <-client.Done():
+			return errors.New("connection closed")
+		case <-ticker.C:
+		}
+
+		if err = client.Ping(id, d.pingTimeout); err != nil {
 			return fmt.Errorf("keepalive failed: %w", err)
 		}
 		d.markOK(time.Now())
 	}
-
-	return nil
 }
 
 // parsePress maps the raw characteristic value to an event. A null value
 // right after subscribing is the initial state, later it is taken as a press
 // because it is unknown what the device sends on a real press.
 func parsePress(value any, sinceSubscribe time.Duration) (event string, code int, ok bool) {
+	return parseValue(value, sinceSubscribe, initialStateWindow)
+}
+
+func parseValue(value any, sinceSubscribe, window time.Duration) (event string, code int, ok bool) {
 	switch v := value.(type) {
 	case nil:
-		if sinceSubscribe < initialStateWindow {
+		if sinceSubscribe < window {
 			return "", 0, false
 		}
 		return "single_press", SwitchEventSinglePress, true
@@ -325,7 +349,7 @@ func (d *doorbell) handleEvent(iid uint64, body []byte, now time.Time) {
 		}
 		d.mu.Unlock()
 
-		eventName, code, ok := parsePress(char.Value, since)
+		eventName, code, ok := parseValue(char.Value, since, d.initialWindow)
 		log.Info().Msgf("[events] %s: raw value %#v, press=%t", d.name, char.Value, ok)
 		if !ok {
 			continue
@@ -465,7 +489,8 @@ func safeURL(u *neturl.URL) string {
 func validateWebhookURL(rawURL string) (*neturl.URL, error) {
 	webhookURL, err := neturl.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse webhook URL: %w", err)
+		// the parse error quotes the input
+		return nil, errors.New("malformed webhook URL")
 	}
 	if webhookURL.Scheme != "http" && webhookURL.Scheme != "https" {
 		return nil, fmt.Errorf("unsupported webhook scheme %q", webhookURL.Scheme)

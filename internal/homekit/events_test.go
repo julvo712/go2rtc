@@ -267,6 +267,11 @@ func TestParsePress(t *testing.T) {
 	_, _, ok = parsePress(nil, time.Second)
 	require.False(t, ok)
 
+	_, _, ok = parsePress(nil, initialStateWindow-time.Nanosecond)
+	require.False(t, ok)
+	_, _, ok = parsePress(nil, initialStateWindow)
+	require.True(t, ok)
+
 	ev, code, ok := parsePress(nil, 3*time.Second)
 	require.True(t, ok)
 	require.Equal(t, "single_press", ev)
@@ -382,4 +387,30 @@ func TestEventsStatus(t *testing.T) {
 	b, err := json.Marshal(eventsStatus(now))
 	require.NoError(t, err)
 	require.JSONEq(t, `{"door":{"stream":"cam","connected":false,"last_ok":"2026-01-02T03:03:20Z","last_ok_age_s":12,"last_press":""}}`, string(b))
+}
+
+func TestWebhookDefaultDelays(t *testing.T) {
+	require.Equal(t, []time.Duration{
+		1 * time.Second, 2 * time.Second, 4 * time.Second,
+		8 * time.Second, 15 * time.Second, 30 * time.Second,
+	}, webhookDelays)
+	require.Equal(t, webhookDelays, newDoorbell("a", "b", "").delays)
+}
+
+func TestWebhookMalformedURLNotLeaked(t *testing.T) {
+	buf := captureLog(t)
+	for _, raw := range []string{"http://user:pa/ss@host/", "http://exa mple.com/secret-id", "://secret-id"} {
+		_, err := validateWebhookURL(raw)
+		require.EqualError(t, err, "malformed webhook URL", raw)
+		err = postWebhook(raw, DoorbellEvent{}, nil)
+		require.NotContains(t, err.Error(), "secret-id")
+		require.NotContains(t, err.Error(), "pa/ss")
+	}
+	require.Empty(t, buf.String())
+}
+
+func TestEventsStatusLastPress(t *testing.T) {
+	d := newDoorbell("door", "cam", "")
+	d.handleEvent(9, []byte(`{"characteristics":[{"aid":1,"iid":9,"value":2}]}`), time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	require.Equal(t, "2026-01-02T03:04:05Z", eventsStatusFor(d).LastPress)
 }

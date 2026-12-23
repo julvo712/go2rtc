@@ -338,3 +338,22 @@ func TestReadResponseTruncatedBody(t *testing.T) {
 		require.Error(t, read(c))
 	})
 }
+
+func TestDoneOnClose(t *testing.T) {
+	c, _, raw := encPair(t)
+	c.StartEventsReader()
+
+	select {
+	case <-c.Done():
+		t.Fatal("done before close")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	require.NoError(t, raw.Close())
+
+	select {
+	case <-c.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("done not closed after connection close")
+	}
+}
