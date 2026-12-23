@@ -1,6 +1,8 @@
 package homekit
 
 import (
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -213,9 +215,11 @@ func testClient(t *testing.T, bin string) (c *Client, readSeq func() uint16) {
 	t.Cleanup(func() { _ = rx.Close() })
 
 	c = &Client{
-		hap:     &hap.Client{},
-		srtp:    srtp.NewServer("127.0.0.1:0"),
-		encoder: &eldEncoder{bin: bin, frameLength: true},
+		hap:  &hap.Client{},
+		srtp: srtp.NewServer("127.0.0.1:0"),
+		probeEncoder: func() (*eldEncoder, error) {
+			return &eldEncoder{bin: bin, frameLength: true}, nil
+		},
 		audioSession: &srtp.Session{
 			PayloadType:  110,
 			RTCPInterval: time.Hour,
@@ -335,14 +339,116 @@ func TestStopClosesPipeline(t *testing.T) {
 	require.Len(t, pids(), 1)
 }
 
+// Start itself needs a paired camera, so this only runs its backchannel part
 func TestMicBeforeStartIsDeferred(t *testing.T) {
 	bin, pids := fakeFFmpeg(t, fakeEncoder)
-	c, _ := testClient(t, bin)
+	c, readSeq := testClient(t, bin)
 	c.backchannelReady = false
 
 	media, codec, track := micTrack(core.CodecOpus)
 	require.NoError(t, c.AddTrack(media, codec, track))
 	require.Nil(t, c.backchannel)
 	require.Empty(t, pids())
-	require.Same(t, track, c.backchannelTrack)
+
+	c.startDeferredBackchannel()
+	for i := 0; i < 5; i++ {
+		require.Equal(t, uint16(i), readSeq())
+	}
+	require.Len(t, pids(), 1)
+	require.Len(t, track.Senders(), 1)
+}
+
+func TestMicBeforeStartAfterStop(t *testing.T) {
+	bin, pids := fakeFFmpeg(t, fakeEncoder)
+	c, _ := testClient(t, bin)
+	c.backchannelReady = false
+
+	media, codec, track := micTrack(core.CodecOpus)
+	require.NoError(t, c.AddTrack(media, codec, track))
+	require.NoError(t, c.Stop())
+
+	c.startDeferredBackchannel()
+	require.Nil(t, c.backchannel)
+	require.Empty(t, pids())
+}
+
+func TestFailedMicKeepsCurrent(t *testing.T) {
+	bin, pids := fakeFFmpeg(t, fakeEncoder)
+	c, readSeq := testClient(t, bin)
+
+	media, codec, track1 := micTrack(core.CodecOpus)
+	require.NoError(t, c.AddTrack(media, codec, track1))
+	require.Equal(t, uint16(0), readSeq())
+
+	c.probeEncoder = func() (*eldEncoder, error) { return nil, errors.New("no encoder") }
+	media, codec, track2 := micTrack(core.CodecOpus)
+	require.Error(t, c.AddTrack(media, codec, track2))
+
+	require.Len(t, track1.Senders(), 1)
+	require.Empty(t, track2.Senders())
+	require.True(t, pidExists(pids()[0]))
+	for i := 1; i < 50; i++ {
+		require.Equal(t, uint16(i), readSeq())
+	}
+}
+
+// the first encoder crashes, the second one has to get only recent packets
+func TestBackchannelCrashDropsOldPackets(t *testing.T) {
+	bin, pids := fakeFFmpeg(t, `[ $(wc -l < "$(dirname "$0")/pids") -gt 1 ] && exec sleep 100; exit 1`)
+	timing := backchannelTiming{idle: time.Hour, flush: 300 * time.Millisecond, retry: time.Second}
+	p, _ := startTestPipeline(t, bin, timing)
+
+	sent, restart := 0, 0
+	send := func() {
+		packet := opusPacket()
+		packet.Timestamp = uint32(sent)
+		p.WriteRTP(packet)
+		sent++
+		time.Sleep(10 * time.Millisecond)
+	}
+	for start := time.Now(); restart == 0; send() {
+		require.Less(t, time.Since(start), 5*time.Second)
+		if len(pids()) == 2 {
+			restart = sent
+		}
+	}
+	require.Greater(t, restart, 50)
+
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sdpPort(t)})
+	require.NoError(t, err)
+	defer conn.Close()
+	for i := 0; i < 50; i++ {
+		send()
+	}
+
+	buf := make([]byte, 1500)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	var packet rtp.Packet
+	require.NoError(t, packet.Unmarshal(buf[:n]))
+	require.InDelta(t, restart, int(packet.Timestamp), 10)
+}
+
+// FDK-AAC repeats the StreamMuxConfig in every 10th frame, together with audio
+func TestExtractAACWithMuxConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		frame string
+		size  int
+	}{
+		{"16kHz", "2000f8f0312c00bc001c121f98b4a1c0623010ce5f60f8f8034f628627ae00e3196f92604fa915b3949b5a25d194b5de5545b89b437e47b8402324f54bb97b2ecbed6235beddfa85b9cf23c0002e001201d60000", 72},
+		{"24kHz", "2000f8ec3126a00001c1ac0ab6662908107ae475a0d490a391e78c752e40f22e5d8eb9ba03a374512654cede4821c54508d0d9544c5c0682aa25a16030155400", 53},
+		{"8kHz without SBR", "2000f8f6300013150f4f51ecc710461ff607f87dc0069494f007588ca5aa480077a6cd634d5eafe97018ecdfaaec9f7d4bee1d11f72e93caa030666b3e0048d189e738264d1680c4018f05553e81eef67ce956b5af44c3a422aa6aac52038c8f12c6398000b0507651a5950b01ae48a0852d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2800", 168},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := hex.DecodeString(tc.frame)
+			require.NoError(t, err)
+			require.Len(t, extractAACFromAME(b), tc.size)
+
+			for i := range b {
+				extractAACFromAME(b[:i]) // must not panic
+			}
+		})
+	}
 }

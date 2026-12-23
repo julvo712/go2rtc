@@ -33,15 +33,15 @@ type Client struct {
 
 	stream *camera.Stream
 
-	backchannelMu      sync.Mutex           // protects all backchannel fields
-	backchannelReady   bool                 // audioSession can be used, set by Start
-	backchannelStopped bool                 // set by Stop
-	backchannelCodec   *core.Codec          // codec of the backchannel track (for deferred start)
-	backchannelTrack   *core.Receiver       // backchannel track (for deferred start)
-	backchannelSender  *core.Sender         // sender of the current mic
-	backchannel        *backchannelPipeline // ffmpeg Opus→AAC-ELD transcoder
-	encoder            *eldEncoder          // probed on first use
-	sequencer          *rtpSequencer        // numbers all packets to audioSession
+	backchannelMu      sync.Mutex                  // protects all backchannel fields
+	backchannelReady   bool                        // audioSession can be used, set by Start
+	backchannelStopped bool                        // set by Stop
+	backchannelCodec   *core.Codec                 // codec of the backchannel track (for deferred start)
+	backchannelTrack   *core.Receiver              // backchannel track (for deferred start)
+	backchannelSender  *core.Sender                // sender of the current mic
+	backchannel        *backchannelPipeline        // ffmpeg Opus→AAC-ELD transcoder
+	probeEncoder       func() (*eldEncoder, error) // replaced in tests
+	sequencer          *rtpSequencer               // numbers all packets to audioSession
 
 	forwardAudio *forwardAudioPipeline // ffmpeg ELD→Opus transcoder (camera mic → browser)
 
@@ -74,6 +74,8 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 		},
 		hap:  conn,
 		srtp: server,
+
+		probeEncoder: probeELDEncoder,
 	}
 
 	return client, nil
@@ -224,15 +226,39 @@ func (c *Client) unmuteSpeaker() {
 	}
 }
 
+// startDeferredBackchannel is called when audioSession can be used. It starts
+// the backchannel if a track was registered via AddTrack before.
+func (c *Client) startDeferredBackchannel() {
+	c.backchannelMu.Lock()
+	defer c.backchannelMu.Unlock()
+
+	c.backchannelReady = !c.backchannelStopped
+	if c.backchannelReady && c.backchannelTrack != nil {
+		if err := c.startBackchannel(); err != nil {
+			// Backchannel failure is non-fatal — video/audio reception still works
+			log.Printf("[homekit] backchannel failed: %v", err)
+		}
+	}
+}
+
 // startBackchannel wires up the backchannel audio pipeline after the SRTP
 // session has been established. It replaces the previous mic, the newest wins.
 // Must be called with backchannelMu held.
 func (c *Client) startBackchannel() error {
-	c.unmuteSpeaker()
-	c.stopBackchannel()
-
 	codec := c.backchannelCodec
 	track := c.backchannelTrack
+	direct := codec.Name == core.CodecELD || codec.Name == core.CodecAAC
+
+	var encoder *eldEncoder
+	if !direct {
+		var err error
+		if encoder, err = c.probeEncoder(); err != nil {
+			return fmt.Errorf("homekit: backchannel: %w", err)
+		}
+	}
+
+	c.unmuteSpeaker()
+	c.stopBackchannel()
 
 	media := &core.Media{
 		Kind:      core.KindAudio,
@@ -245,7 +271,7 @@ func (c *Client) startBackchannel() error {
 	// The camera only speaks AAC-ELD. If the incoming track is already AAC-ELD,
 	// we can forward directly. Otherwise we need ffmpeg transcoding (typically
 	// Opus from WebRTC → AAC-ELD for the camera).
-	if codec.Name == core.CodecELD || codec.Name == core.CodecAAC {
+	if direct {
 		sequencer := c.backchannelSequencer(480)
 		sender.Handler = func(packet *rtp.Packet) {
 			clone := *packet
@@ -253,16 +279,9 @@ func (c *Client) startBackchannel() error {
 			c.writeBackchannel(&clone)
 		}
 	} else {
-		if c.encoder == nil {
-			encoder, err := probeELDEncoder()
-			if err != nil {
-				return fmt.Errorf("homekit: backchannel: %w", err)
-			}
-			c.encoder = encoder
-		}
 		pipeline, err := startBackchannelPipeline(
-			c.encoder, c.audioSampleRate(), defaultBackchannelTiming,
-			c.backchannelSequencer(c.encoder.step()), c.writeBackchannel,
+			encoder, c.audioSampleRate(), defaultBackchannelTiming,
+			c.backchannelSequencer(encoder.step()), c.writeBackchannel,
 		)
 		if err != nil {
 			return fmt.Errorf("homekit: %w", err)
@@ -435,16 +454,7 @@ func (c *Client) Start() error {
 	c.audioSession.PayloadType = audioCodec.RTPParams[0].PayloadType
 	c.audioSession.RTCPInterval = toDuration(audioCodec.RTPParams[0].RTCPInterval)
 
-	// Start backchannel pipeline if a backchannel track was registered via AddTrack
-	c.backchannelMu.Lock()
-	c.backchannelReady = !c.backchannelStopped
-	if c.backchannelReady && c.backchannelTrack != nil {
-		if err := c.startBackchannel(); err != nil {
-			// Backchannel failure is non-fatal — video/audio reception still works
-			log.Printf("[homekit] backchannel failed: %v", err)
-		}
-	}
-	c.backchannelMu.Unlock()
+	c.startDeferredBackchannel()
 
 	deadline := time.NewTimer(core.ConnDeadline)
 

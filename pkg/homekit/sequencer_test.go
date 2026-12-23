@@ -55,6 +55,52 @@ func TestSequencerGap(t *testing.T) {
 	}
 }
 
+// every encoder restart is a gap followed by a burst of queued frames
+func TestSequencerLeadBounded(t *testing.T) {
+	const burst = 10
+	s := newRTPSequencer(480, 16000)
+	base := time.Unix(1000, 0)
+	now := base
+	s.Next(now)
+
+	for i := 0; i < 50; i++ {
+		now = now.Add(61 * time.Second)
+		for j := 0; j < burst; j++ {
+			_, ts := s.Next(now)
+			lead := int64(ts) - int64(now.Sub(base)/time.Millisecond)*16
+			require.LessOrEqual(t, lead, int64(burst*480), "cycle %d", i)
+			require.Greater(t, lead, int64(-480), "cycle %d", i)
+		}
+	}
+}
+
+func TestSequencerWrap(t *testing.T) {
+	const day = 24 * time.Hour // ts wraps after 74.6 hours
+
+	s := newRTPSequencer(480, 16000)
+	base := time.Unix(1000, 0)
+	now := base
+	_, prev := s.Next(now)
+	wraps := 0
+
+	for now.Sub(base) < 21*day {
+		now = now.Add(7 * time.Hour)
+		for j := 0; j < 10; j++ {
+			_, ts := s.Next(now)
+			if ts < prev {
+				wraps++
+			}
+			prev = ts
+
+			// signed distance to the wall clock modulo 2^32
+			lead := int32(ts - uint32(uint64(now.Sub(base)/time.Second)*16000))
+			require.LessOrEqual(t, lead, int32(10*480))
+			require.Greater(t, lead, int32(-480))
+		}
+	}
+	require.Equal(t, 6, wraps)
+}
+
 func TestSequencerConcurrent(t *testing.T) {
 	s := newRTPSequencer(480, 16000)
 	now := time.Unix(1000, 0)

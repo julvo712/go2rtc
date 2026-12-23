@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/pion/rtp"
 )
 
@@ -251,7 +252,6 @@ func (p *backchannelPipeline) run() {
 				p.stopEncoder()
 			}
 			p.lastStart = time.Time{} // not a crash, no delay for the next start
-			p.queue = nil
 		}
 	}
 }
@@ -262,16 +262,22 @@ func (p *backchannelPipeline) handlePacket(packet *rtp.Packet) {
 		return
 	}
 
+	if p.proc == nil {
+		// Packets during a crash backoff are dropped. Played later, they would
+		// delay everything after them.
+		if time.Since(p.lastStart) < p.timing.retry {
+			return
+		}
+		if err := p.startEncoder(); err != nil {
+			log.Printf("[backchannel] encoder start failed: %v", err)
+			return
+		}
+	}
+
 	if len(p.queue) == backchannelQueueSize {
 		p.queue = p.queue[1:]
 	}
 	p.queue = append(p.queue, packet)
-
-	if p.proc == nil && time.Since(p.lastStart) >= p.timing.retry {
-		if err := p.startEncoder(); err != nil {
-			log.Printf("[backchannel] encoder start failed: %v", err)
-		}
-	}
 }
 
 func (p *backchannelPipeline) sendToEncoder(packet *rtp.Packet) {
@@ -345,6 +351,7 @@ func (p *backchannelPipeline) stopEncoder() {
 	p.proc = nil
 	p.flush = nil
 	p.ready = false
+	p.queue = nil
 }
 
 // freeRTPPort returns a port that is free together with the next one, because
@@ -393,7 +400,6 @@ func writeOpusSDP(port int) (name string, err error) {
 // extracts raw AAC-ELD frames, wraps them in RFC 3640 and sends them.
 func (p *backchannelPipeline) readLOASAndSend(stdout io.Reader) {
 	r := bufio.NewReaderSize(stdout, 4096)
-	firstFrame := true
 
 	for {
 		// Find LOAS sync word: 0x56, then byte with top 3 bits = 111
@@ -432,9 +438,7 @@ func (p *backchannelPipeline) readLOASAndSend(stdout io.Reader) {
 		}
 
 		// Parse AudioMuxElement to extract raw AAC frame
-		aacFrame := extractAACFromAME(ameBuf, firstFrame)
-		firstFrame = false
-
+		aacFrame := extractAACFromAME(ameBuf)
 		if aacFrame == nil {
 			continue
 		}
@@ -461,22 +465,77 @@ func (p *backchannelPipeline) readLOASAndSend(stdout io.Reader) {
 }
 
 // extractAACFromAME extracts the raw AAC frame from an AudioMuxElement.
-// The first AME (useSameStreamMux=0) contains StreamMuxConfig and is skipped.
-// Subsequent AMEs (useSameStreamMux=1) contain PayloadLengthInfo + payload.
-func extractAACFromAME(data []byte, isFirst bool) []byte {
+// With useSameStreamMux=0 a StreamMuxConfig comes before the payload. FDK-AAC
+// repeats it in every 10th frame.
+func extractAACFromAME(data []byte) []byte {
 	if len(data) == 0 {
 		return nil
 	}
 
-	// useSameStreamMux is the top bit. If it's 0, this frame contains
-	// StreamMuxConfig — skip it (but only if we haven't seen any config yet).
-	// After the first frame, a 0 bit means a new StreamMuxConfig (config refresh).
+	offset := 1
 	if data[0]&0x80 == 0 {
-		return nil
+		if offset = skipStreamMuxConfig(data, offset); offset < 0 {
+			return nil
+		}
+	}
+	return extractPayloadFromBitOffset(data, offset)
+}
+
+// skipStreamMuxConfig returns the bit offset after the StreamMuxConfig
+// (ISO 14496-3, 1.7.3), or -1 if it is not like the one of our encoder:
+// a single AAC-ELD layer with one or two channels.
+func skipStreamMuxConfig(data []byte, offset int) int {
+	read := func(n int) int {
+		v := readBits(data, offset, n)
+		offset += n
+		return v
 	}
 
-	// useSameStreamMux=1: extract payload after PayloadLengthInfo
-	return extractPayloadFromBitOffset(data, 1)
+	// audioMuxVersion=0, allStreamsSameTimeFraming=1, numSubFrames=0,
+	// numProgram=0, numLayer=0
+	if read(1+1+6+4+3) != 1<<13 {
+		return -1
+	}
+
+	// AudioSpecificConfig
+	if read(5) != 31 || read(6) != aac.TypeAACELD-32 {
+		return -1
+	}
+	if read(4) == 15 {
+		read(24) // samplingFrequency
+	}
+	if channels := read(4); channels != 1 && channels != 2 {
+		return -1
+	}
+
+	// ELDSpecificConfig
+	read(1 + 3)       // frameLengthFlag, resilience flags
+	if read(1) == 1 { // ldSbrPresentFlag
+		read(1 + 1)             // ldSbrSamplingRate, ldSbrCrcFlag
+		read(1 + 4 + 4 + 3 + 2) // sbr_header
+		extra1, extra2 := read(1), read(1)
+		if extra1 == 1 {
+			read(2 + 1 + 2)
+		}
+		if extra2 == 1 {
+			read(2 + 2 + 1 + 1)
+		}
+	}
+	if read(4) != 0 { // eldExtType=ELDEXT_TERM
+		return -1
+	}
+	if read(2) != 0 { // epConfig
+		return -1
+	}
+
+	if read(3) != 0 { // frameLengthType
+		return -1
+	}
+	read(8)                           // latmBufferFullness
+	if read(1) != 0 || read(1) != 0 { // otherDataPresent, crcCheckPresent
+		return -1
+	}
+	return offset
 }
 
 // extractPayloadFromBitOffset reads PayloadLengthInfo starting at the given
