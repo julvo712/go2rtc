@@ -1,0 +1,127 @@
+package homekit
+
+import (
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/AlexxIT/go2rtc/pkg/srtp"
+	"github.com/pion/rtp"
+	psrtp "github.com/pion/srtp/v3"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSequencerContinuous(t *testing.T) {
+	s := newRTPSequencer(480, 16000)
+	now := time.Unix(1000, 0)
+
+	// jitter below the gap threshold must not leak into the timestamp
+	for i, d := range []time.Duration{0, 30, 5, 70, 199, 30} {
+		now = now.Add(d * time.Millisecond)
+		seq, ts := s.Next(now)
+		require.Equal(t, uint16(i), seq)
+		require.Equal(t, uint32(i*480), ts)
+	}
+}
+
+func TestSequencerGap(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		clockRate uint32
+		gap       time.Duration
+		advance   uint32
+	}{
+		{"threshold", 16000, 200 * time.Millisecond, 2880}, // 3200 samples
+		{"10s 16kHz", 16000, 10 * time.Second, 159840},     // 160000 samples
+		{"10s 24kHz", 24000, 10 * time.Second, 240000},
+		{"30 days", 16000, 720 * time.Hour, uint32(uint64(720*3600*16000) / 480 * 480 % (1 << 32))},
+		{"less than one step", 1000, 300 * time.Millisecond, 480},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRTPSequencer(480, tc.clockRate)
+			now := time.Unix(1000, 0)
+			s.Next(now)
+
+			now = now.Add(tc.gap)
+			seq, ts := s.Next(now)
+			require.Equal(t, uint16(1), seq)
+			require.Equal(t, tc.advance, ts)
+
+			seq, ts = s.Next(now.Add(30 * time.Millisecond))
+			require.Equal(t, uint16(2), seq)
+			require.Equal(t, tc.advance+480, ts)
+		})
+	}
+}
+
+func TestSequencerConcurrent(t *testing.T) {
+	s := newRTPSequencer(480, 16000)
+	now := time.Unix(1000, 0)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				s.Next(now)
+			}
+		}()
+	}
+	wg.Wait()
+
+	seq, ts := s.Next(now)
+	require.Equal(t, uint16(1000), seq)
+	require.Equal(t, uint32(1000*480), ts)
+}
+
+// an encoder restart must not trip the receiver's replay protection
+func TestSequencerSRTPReplay(t *testing.T) {
+	key, salt := make([]byte, 16), make([]byte, 14)
+
+	rx, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer rx.Close()
+	port := uint16(rx.LocalAddr().(*net.UDPAddr).Port)
+
+	session := &srtp.Session{
+		PayloadType:  110,
+		RTCPInterval: time.Hour,
+		Local:        &srtp.Endpoint{Addr: "127.0.0.1", MasterKey: key, MasterSalt: salt, SSRC: 1},
+		Remote:       &srtp.Endpoint{Addr: "127.0.0.1", Port: port, MasterKey: key, MasterSalt: salt, SSRC: 2},
+	}
+	server := srtp.NewServer("127.0.0.1:0")
+	server.AddSession(session)
+	defer server.DelSession(session)
+
+	dec, err := psrtp.CreateContext(key, salt, psrtp.ProtectionProfileAes128CmHmacSha1_80, psrtp.SRTPReplayProtection(64))
+	require.NoError(t, err)
+
+	sequencer := newRTPSequencer(480, 16000)
+	now := time.Unix(1000, 0)
+	buf := make([]byte, 2048)
+	accepted := 0
+
+	for run := 0; run < 2; run++ {
+		for i := 0; i < 1000; i++ {
+			now = now.Add(30 * time.Millisecond)
+			seq, ts := sequencer.Next(now)
+			_, err = session.WriteRTP(&rtp.Packet{
+				Header:  rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: ts},
+				Payload: []byte{1, 2, 3},
+			})
+			require.NoError(t, err)
+
+			require.NoError(t, rx.SetReadDeadline(time.Now().Add(time.Second)))
+			n, _, err := rx.ReadFrom(buf)
+			require.NoError(t, err)
+			if _, err = dec.DecryptRTP(nil, buf[:n], nil); err == nil {
+				accepted++
+			}
+		}
+		now = now.Add(10 * time.Second)
+	}
+
+	require.Equal(t, 2000, accepted)
+}
