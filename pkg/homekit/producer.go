@@ -39,6 +39,7 @@ type Client struct {
 	backchannelCodec   *core.Codec                 // codec of the backchannel track (for deferred start)
 	backchannelTrack   *core.Receiver              // backchannel track (for deferred start)
 	backchannelSender  *core.Sender                // sender of the current mic
+	backchannelPending *core.Sender                // placeholder until Start, never started
 	backchannel        *backchannelPipeline        // ffmpeg Opus→AAC-ELD transcoder
 	probeEncoder       func() (*eldEncoder, error) // replaced in tests
 	sequencer          *rtpSequencer               // numbers all packets to audioSession
@@ -97,19 +98,38 @@ func (c *Client) GetMedias() []*core.Media {
 		return nil
 	}
 
-	char := acc.GetCharacter(camera.TypeSupportedVideoStreamConfiguration)
-	if char == nil {
-		return nil
-	}
-	if err = char.ReadTLV8(&c.videoConfig); err != nil {
-		return nil
-	}
+	// Some cameras (ex. Logitech Circle 2) expose several RTP stream
+	// services and the first one is a stub: streaming status "unavailable"
+	// and a video config carrying no VideoAttrs. acc.GetCharacter() scans
+	// the whole accessory and returns that one. Pick the richest service
+	// that actually parses, like GetFreeStream() does on the stream side.
+	found := false
+	for _, srv := range acc.Services {
+		charVideo := srv.GetCharacter(camera.TypeSupportedVideoStreamConfiguration)
+		charAudio := srv.GetCharacter(camera.TypeSupportedAudioStreamConfiguration)
+		if charVideo == nil || charAudio == nil {
+			continue
+		}
 
-	char = acc.GetCharacter(camera.TypeSupportedAudioStreamConfiguration)
-	if char == nil {
-		return nil
+		var videoConfig camera.SupportedVideoStreamConfiguration
+		if charVideo.ReadTLV8(&videoConfig) != nil || len(videoConfig.Codecs) == 0 ||
+			len(videoConfig.Codecs[0].CodecParams) == 0 {
+			continue
+		}
+
+		var audioConfig camera.SupportedAudioStreamConfiguration
+		if charAudio.ReadTLV8(&audioConfig) != nil || len(audioConfig.Codecs) == 0 ||
+			len(audioConfig.Codecs[0].CodecParams) == 0 {
+			continue
+		}
+
+		if !found || len(videoConfig.Codecs[0].VideoAttrs) > len(c.videoConfig.Codecs[0].VideoAttrs) {
+			c.videoConfig = videoConfig
+			c.audioConfig = audioConfig
+			found = true
+		}
 	}
-	if err = char.ReadTLV8(&c.audioConfig); err != nil {
+	if !found {
 		return nil
 	}
 
@@ -182,9 +202,24 @@ func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Rece
 		if err := c.startBackchannel(); err != nil {
 			return fmt.Errorf("homekit: late backchannel start: %w", err)
 		}
+		return nil
 	}
 
+	// The streams module forgets a mic track without senders, so it would not
+	// be restored after a reconnect.
+	pending := core.NewSender(media, codec).WithParent(track)
+	c.releasePending()
+	c.backchannelPending = pending
+
 	return nil
+}
+
+// releasePending must be called with backchannelMu held.
+func (c *Client) releasePending() {
+	if c.backchannelPending != nil {
+		c.backchannelPending.Close()
+		c.backchannelPending = nil
+	}
 }
 
 // unmuteSpeaker sets the Speaker service's Mute characteristic to false.
@@ -299,6 +334,7 @@ func (c *Client) startBackchannel() error {
 	}
 
 	sender.HandleRTP(track)
+	c.releasePending() // after HandleRTP, so the track always has a sender
 	c.backchannelSender = sender
 	c.Senders = append(c.Senders, sender)
 	return nil
@@ -520,6 +556,7 @@ func (c *Client) Stop() error {
 	c.backchannelMu.Lock()
 	c.backchannelStopped = true
 	c.stopBackchannel()
+	c.releasePending()
 	c.backchannelMu.Unlock()
 
 	// after the backchannel, because Start can still change Senders before

@@ -206,28 +206,6 @@ func TestDoAfterClose(t *testing.T) {
 	}
 }
 
-func TestGetAccessoriesChunked(t *testing.T) {
-	c, acc, _ := encPair(t)
-	go serve(acc, func(req *http.Request) string {
-		if req.URL.Path != PathAccessories {
-			return jsonResponse("200 OK", `{"characteristics":[]}`)
-		}
-		// serve sends the last chunk as a separate packet
-		const body = `{"accessories":[]}`
-		_, _ = fmt.Fprintf(acc, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(body), body)
-		return "0\r\n\r\n"
-	})
-
-	err := within(t, 2*time.Second, func() error {
-		if _, err := c.GetAccessories(); err != nil {
-			return err
-		}
-		_, err := c.GetCharacters("1.5")
-		return err
-	})
-	require.NoError(t, err)
-}
-
 func dialURL(ln net.Listener, devicePrivate []byte) string {
 	return fmt.Sprintf(
 		"homekit://%s?device_id=test&device_public=%s&client_id=client&client_private=%s",

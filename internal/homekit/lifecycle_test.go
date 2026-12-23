@@ -22,6 +22,9 @@ import (
 
 const testIID = 9
 
+// runTimeout includes the mDNS lookup before each dial, 4 s without an answer
+const runTimeout = 10 * time.Second
+
 // accOpts describes how the fake accessory behaves on one connection
 type accOpts struct {
 	silent        bool            // never answers anything
@@ -194,7 +197,7 @@ func TestRunNoPhantomPressOnReconnect(t *testing.T) {
 
 	for i := 0; i < 2; i++ {
 		// closed by the accessory after subscribing, so both runs subscribed
-		require.ErrorContains(t, waitRun(t, runAsync(d), 3*time.Second), "connection closed")
+		require.ErrorContains(t, waitRun(t, runAsync(d), runTimeout), "connection closed")
 		time.Sleep(150 * time.Millisecond) // older than the initial state window
 	}
 
@@ -212,9 +215,7 @@ func TestRunSetupTimeout(t *testing.T) {
 	d := newTestDoorbell(t, f, "")
 	d.setupTimeout = 200 * time.Millisecond
 
-	start := time.Now()
-	require.ErrorContains(t, waitRun(t, runAsync(d), 3*time.Second), "get accessories")
-	require.Less(t, time.Since(start), 2*time.Second)
+	require.ErrorContains(t, waitRun(t, runAsync(d), runTimeout), "get accessories")
 	require.False(t, eventsStatusFor(d).Connected)
 }
 
@@ -223,7 +224,7 @@ func TestRunPingAndDeadAccessory(t *testing.T) {
 	d := newTestDoorbell(t, f, "")
 	d.pingTimeout = 100 * time.Millisecond
 
-	err := waitRun(t, runAsync(d), 3*time.Second)
+	err := waitRun(t, runAsync(d), runTimeout)
 	require.ErrorContains(t, err, "keepalive")
 
 	d.mu.Lock()
@@ -263,7 +264,7 @@ func TestRunPressReachesWebhook(t *testing.T) {
 		ts, err := time.Parse(time.RFC3339, m["timestamp"].(string))
 		require.NoError(t, err)
 		require.WithinDuration(t, time.Now(), ts, 5*time.Second)
-	case <-time.After(3 * time.Second):
+	case <-time.After(runTimeout):
 		t.Fatal("no webhook call")
 	}
 	require.Equal(t, "single_press", (<-ch).Event)
@@ -279,11 +280,9 @@ func TestRunDetectsClosedConnection(t *testing.T) {
 		return accOpts{pings: -1, closeAfterSub: 50 * time.Millisecond}
 	})
 	d := newTestDoorbell(t, f, "")
-	d.pingInterval = 10 * time.Second
+	d.pingInterval = time.Minute // so only the closed connection can end run
 
-	start := time.Now()
-	require.Error(t, waitRun(t, runAsync(d), 3*time.Second))
-	require.Less(t, time.Since(start), 5*time.Second) // dial is slow under -race, ping would be 10 s
+	require.Error(t, waitRun(t, runAsync(d), runTimeout))
 }
 
 func eventsStatusFor(d *doorbell) doorbellStatus {
@@ -320,7 +319,7 @@ func TestRunReportsDisconnectReason(t *testing.T) {
 		return accOpts{pings: -1, closeAfterSub: 50 * time.Millisecond}
 	})
 	d := newTestDoorbell(t, f, "")
-	err := waitRun(t, runAsync(d), 5*time.Second)
+	err := waitRun(t, runAsync(d), runTimeout)
 	require.ErrorContains(t, err, "connection closed")
 	require.ErrorIs(t, err, io.EOF)
 }

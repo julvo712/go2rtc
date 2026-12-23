@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:labs
 
 # 1. Build go2rtc binary
-ARG GO_VERSION="1.25"
+ARG GO_VERSION="1.26"
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
 ARG TARGETPLATFORM

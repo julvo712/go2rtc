@@ -350,6 +350,8 @@ func TestMicBeforeStartIsDeferred(t *testing.T) {
 	require.NoError(t, c.AddTrack(media, codec, track))
 	require.Nil(t, c.backchannel)
 	require.Empty(t, pids())
+	// streams forgets mics without senders, they would be lost on reconnect
+	require.True(t, track.HasSenders())
 
 	c.startDeferredBackchannel()
 	for i := 0; i < 5; i++ {
@@ -367,6 +369,7 @@ func TestMicBeforeStartAfterStop(t *testing.T) {
 	media, codec, track := micTrack(core.CodecOpus)
 	require.NoError(t, c.AddTrack(media, codec, track))
 	require.NoError(t, c.Stop())
+	require.False(t, track.HasSenders())
 
 	c.startDeferredBackchannel()
 	require.Nil(t, c.backchannel)

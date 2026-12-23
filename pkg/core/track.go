@@ -27,9 +27,13 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		Media: media,
 	}
 	r.Input = func(packet *Packet) {
+		r.mu.Lock()
 		r.Bytes += len(packet.Payload)
 		r.Packets++
-		for _, child := range r.getChilds() {
+		childs := r.childs
+		r.mu.Unlock()
+
+		for _, child := range childs {
 			child.Input(packet)
 		}
 	}
@@ -52,7 +56,7 @@ func (r *Receiver) Senders() []*Sender {
 
 // HasSenders can be called while senders are added and removed.
 func (r *Receiver) HasSenders() bool {
-	return len(r.getChilds()) > 0
+	return len(r.children()) > 0
 }
 
 // Deprecated: should be removed
@@ -154,12 +158,19 @@ func (s *Sender) Start() {
 }
 
 func (s *Sender) Wait() {
-	if done := s.done; done != nil {
+	s.mu.Lock()
+	done := s.done
+	s.mu.Unlock()
+
+	if done != nil {
 		<-done
 	}
 }
 
 func (s *Sender) State() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if s.buf == nil {
 		return "closed"
 	}
@@ -182,6 +193,7 @@ func (s *Sender) Close() {
 }
 
 func (r *Receiver) MarshalJSON() ([]byte, error) {
+	r.mu.Lock()
 	v := struct {
 		ID      uint32   `json:"id"`
 		Codec   *Codec   `json:"codec"`
@@ -194,13 +206,15 @@ func (r *Receiver) MarshalJSON() ([]byte, error) {
 		Bytes:   r.Bytes,
 		Packets: r.Packets,
 	}
-	for _, child := range r.getChilds() {
+	for _, child := range r.childs {
 		v.Childs = append(v.Childs, child.id)
 	}
+	r.mu.Unlock()
 	return json.Marshal(v)
 }
 
 func (s *Sender) MarshalJSON() ([]byte, error) {
+	s.mu.Lock()
 	v := struct {
 		ID      uint32 `json:"id"`
 		Codec   *Codec `json:"codec"`
@@ -218,5 +232,6 @@ func (s *Sender) MarshalJSON() ([]byte, error) {
 	if s.parent != nil {
 		v.Parent = s.parent.id
 	}
+	s.mu.Unlock()
 	return json.Marshal(v)
 }
