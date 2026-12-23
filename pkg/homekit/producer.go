@@ -93,6 +93,10 @@ func (c *Client) GetMedias() []*core.Media {
 		return c.Medias
 	}
 
+	// A dead camera must not block the caller, real ones can need over a second.
+	_ = c.hap.Conn.SetDeadline(time.Now().Add(core.ConnDeadline))
+	defer c.hap.Conn.SetDeadline(time.Time{})
+
 	acc, err := c.hap.GetFirstAccessory()
 	if err != nil {
 		return nil

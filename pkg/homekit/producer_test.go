@@ -25,15 +25,7 @@ func TestUnmuteDeadline(t *testing.T) {
 	cam, c, _ := dialFakeCamera(t, bin)
 	c.backchannelReady = true
 
-	hang := make(chan struct{})
-	t.Cleanup(func() {
-		select {
-		case <-hang:
-		default:
-			close(hang)
-		}
-	})
-	cam.hang.Store(&hang)
+	resume := cam.stall(t)
 
 	done := make(chan error, 1)
 	go func() {
@@ -49,9 +41,28 @@ func TestUnmuteDeadline(t *testing.T) {
 	eventually(t, func() bool { return len(pids()) == 1 }, "encoder not started")
 
 	// the connection is still usable
-	close(hang)
+	resume()
 	_, err := c.hap.GetFirstAccessory()
 	require.NoError(t, err)
+}
+
+func TestMediasDeadline(t *testing.T) {
+	cam, c, _ := dialFakeCamera(t, "")
+	c.Medias = nil
+	resume := cam.stall(t)
+
+	done := make(chan []*core.Media, 1)
+	go func() { done <- c.GetMedias() }()
+	select {
+	case medias := <-done:
+		require.Empty(t, medias)
+	case <-time.After(core.ConnDeadline + 2*time.Second):
+		require.Fail(t, "GetMedias is blocked by the camera")
+	}
+
+	// the deadline is only for this request
+	resume()
+	require.NotEmpty(t, c.GetMedias())
 }
 
 // fakeBoth is the encoder of the mic or the decoder of the camera audio.
