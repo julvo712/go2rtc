@@ -193,7 +193,8 @@ func TestRunNoPhantomPressOnReconnect(t *testing.T) {
 	ch := listen(t)
 
 	for i := 0; i < 2; i++ {
-		require.Error(t, waitRun(t, runAsync(d), 3*time.Second))
+		// closed by the accessory after subscribing, so both runs subscribed
+		require.ErrorContains(t, waitRun(t, runAsync(d), 3*time.Second), "connection closed")
 		time.Sleep(150 * time.Millisecond) // older than the initial state window
 	}
 
@@ -212,7 +213,7 @@ func TestRunSetupTimeout(t *testing.T) {
 	d.setupTimeout = 200 * time.Millisecond
 
 	start := time.Now()
-	require.Error(t, waitRun(t, runAsync(d), 3*time.Second))
+	require.ErrorContains(t, waitRun(t, runAsync(d), 3*time.Second), "get accessories")
 	require.Less(t, time.Since(start), 2*time.Second)
 	require.False(t, eventsStatusFor(d).Connected)
 }
@@ -300,4 +301,26 @@ func eventsStatusAt(d *doorbell, now time.Time) doorbellStatus {
 		doorbellsMu.Unlock()
 	}()
 	return eventsStatus(now)["x"]
+}
+
+func TestRunMalformedStreamURLNotLogged(t *testing.T) {
+	streams.HandleFunc("homekit", func(string) (core.Producer, error) { return nil, nil })
+	name := "lifecycle-" + t.Name()
+	_, err := streams.New(name, "homekit://host:xx/?client_private=SECRET")
+	require.NoError(t, err)
+	t.Cleanup(func() { streams.Delete(name) })
+
+	err = newDoorbell("door", name, "").run()
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "SECRET")
+}
+
+func TestRunReportsDisconnectReason(t *testing.T) {
+	f := newFakeAcc(t, func(int) accOpts {
+		return accOpts{pings: -1, closeAfterSub: 50 * time.Millisecond}
+	})
+	d := newTestDoorbell(t, f, "")
+	err := waitRun(t, runAsync(d), 5*time.Second)
+	require.ErrorContains(t, err, "connection closed")
+	require.ErrorIs(t, err, io.EOF)
 }

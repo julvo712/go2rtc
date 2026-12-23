@@ -51,7 +51,8 @@ type Client struct {
 func Dial(rawURL string) (*Client, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, err
+		// the parse error quotes the URL, which holds the client private key
+		return nil, errors.New("hap: malformed URL")
 	}
 
 	query := u.Query()
@@ -276,6 +277,12 @@ func (c *Client) StartEventsReader() {
 	c.done = make(chan struct{})
 
 	go c.eventsReader()
+}
+
+// Err returns why the events reader ended. Only safe to call after Done is
+// closed.
+func (c *Client) Err() error {
+	return c.err
 }
 
 // Done is closed when the events reader ends, so the connection is dead.

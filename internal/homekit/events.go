@@ -32,7 +32,9 @@ const (
 
 const (
 	maxWebhookResponseBody = 1 << 20 // 1 MiB
-	reconnectDelay         = 10 * time.Second
+	reconnectSlow          = 10 * time.Second
+	reconnectFast          = time.Second
+	minLived               = 60 * time.Second // shorter subscribed connections are not worth a fast retry
 	setupTimeout           = 10 * time.Second
 	pingInterval           = 30 * time.Second
 	pingTimeout            = 10 * time.Second
@@ -183,13 +185,25 @@ func (d *doorbell) loop() {
 	for {
 		err := d.run()
 		d.setConnected(false)
-		if err != nil {
-			log.Error().Err(err).Msgf("[events] %s listener failed, reconnecting in %s", d.name, reconnectDelay)
-		} else {
-			log.Warn().Msgf("[events] %s listener disconnected, reconnecting in %s", d.name, reconnectDelay)
-		}
-		time.Sleep(reconnectDelay)
+
+		d.mu.Lock()
+		subscribedAt := d.subscribedAt
+		d.mu.Unlock()
+
+		delay := reconnectDelay(subscribedAt, time.Now())
+		log.Error().Err(err).Msgf("[events] %s listener failed, reconnecting in %s", d.name, delay)
+		time.Sleep(delay)
 	}
+}
+
+// reconnectDelay is short only after a connection that was subscribed for a
+// while, to close the blind window after a drop without a tight loop on an
+// accessory that accepts the subscription and drops right away.
+func reconnectDelay(subscribedAt, now time.Time) time.Duration {
+	if !subscribedAt.IsZero() && now.Sub(subscribedAt) >= minLived {
+		return reconnectFast
+	}
+	return reconnectSlow
 }
 
 func (d *doorbell) setConnected(v bool) {
@@ -215,11 +229,21 @@ func (d *doorbell) run() error {
 		return fmt.Errorf("stream %q has no homekit source", d.stream)
 	}
 
+	// the URL holds the client private key and the parse error quotes it
+	if _, err := neturl.Parse(rawURL); err != nil {
+		return errors.New("malformed homekit URL")
+	}
+
+	// also tells loop() that this connection never subscribed
+	d.mu.Lock()
+	d.subscribedAt = time.Time{}
+	d.mu.Unlock()
+
 	log.Info().Msgf("[events] %s: connecting to %s", d.name, d.stream)
 
 	client, err := hap.Dial(rawURL)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return fmt.Errorf("dial: %w", sanitizeErr(err))
 	}
 	defer client.Close()
 
@@ -250,11 +274,6 @@ func (d *doorbell) run() error {
 		d.handleEvent(iid, body, time.Now())
 	}
 
-	// a stale value would make the initial state of this connection a press
-	d.mu.Lock()
-	d.subscribedAt = time.Time{}
-	d.mu.Unlock()
-
 	// demuxes events from regular responses on the encrypted connection
 	client.StartEventsReader()
 
@@ -283,7 +302,7 @@ func (d *doorbell) run() error {
 	for {
 		select {
 		case <-client.Done():
-			return errors.New("connection closed")
+			return fmt.Errorf("connection closed: %w", client.Err())
 		case <-ticker.C:
 		}
 
@@ -297,11 +316,7 @@ func (d *doorbell) run() error {
 // parsePress maps the raw characteristic value to an event. A null value
 // right after subscribing is the initial state, later it is taken as a press
 // because it is unknown what the device sends on a real press.
-func parsePress(value any, sinceSubscribe time.Duration) (event string, code int, ok bool) {
-	return parseValue(value, sinceSubscribe, initialStateWindow)
-}
-
-func parseValue(value any, sinceSubscribe, window time.Duration) (event string, code int, ok bool) {
+func parsePress(value any, sinceSubscribe, window time.Duration) (event string, code int, ok bool) {
 	switch v := value.(type) {
 	case nil:
 		if sinceSubscribe < window {
@@ -349,7 +364,7 @@ func (d *doorbell) handleEvent(iid uint64, body []byte, now time.Time) {
 		}
 		d.mu.Unlock()
 
-		eventName, code, ok := parseValue(char.Value, since, d.initialWindow)
+		eventName, code, ok := parsePress(char.Value, since, d.initialWindow)
 		log.Info().Msgf("[events] %s: raw value %#v, press=%t", d.name, char.Value, ok)
 		if !ok {
 			continue
@@ -493,7 +508,7 @@ func validateWebhookURL(rawURL string) (*neturl.URL, error) {
 		return nil, errors.New("malformed webhook URL")
 	}
 	if webhookURL.Scheme != "http" && webhookURL.Scheme != "https" {
-		return nil, fmt.Errorf("unsupported webhook scheme %q", webhookURL.Scheme)
+		return nil, errors.New("unsupported webhook scheme")
 	}
 	if webhookURL.Host == "" {
 		return nil, fmt.Errorf("webhook URL missing host")

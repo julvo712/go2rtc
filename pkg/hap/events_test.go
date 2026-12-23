@@ -357,3 +357,30 @@ func TestDoneOnClose(t *testing.T) {
 		t.Fatal("done not closed after connection close")
 	}
 }
+
+func TestErrAfterDone(t *testing.T) {
+	t.Run("eof", func(t *testing.T) {
+		c, _, raw := encPair(t)
+		c.StartEventsReader()
+		require.NoError(t, raw.Close())
+		<-c.Done()
+		require.ErrorIs(t, c.Err(), io.EOF)
+	})
+
+	t.Run("oversize", func(t *testing.T) {
+		c, _, raw := encPair(t)
+		c.StartEventsReader()
+		const size = packetSizeMax + 1
+		_, err := raw.Write(append([]byte{size & 0xFF, size >> 8}, make([]byte, size+Overhead)...))
+		require.NoError(t, err)
+		<-c.Done()
+		require.Error(t, c.Err())
+		require.NotErrorIs(t, c.Err(), io.EOF)
+	})
+}
+
+func TestDialMalformedURLNotQuoted(t *testing.T) {
+	_, err := Dial("homekit://host:xx/?client_private=SECRET")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "SECRET")
+}

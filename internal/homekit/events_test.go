@@ -253,26 +253,26 @@ func TestWebhookInvalidURL(t *testing.T) {
 
 func TestParsePress(t *testing.T) {
 	for value, want := range map[float64]string{0: "single_press", 1: "double_press", 2: "long_press"} {
-		ev, code, ok := parsePress(value, time.Hour)
+		ev, code, ok := parsePress(value, time.Hour, initialStateWindow)
 		require.True(t, ok)
 		require.Equal(t, want, ev)
 		require.EqualValues(t, value, code)
 	}
 
-	_, _, ok := parsePress(float64(7), time.Hour)
+	_, _, ok := parsePress(float64(7), time.Hour, initialStateWindow)
 	require.False(t, ok)
-	_, _, ok = parsePress("x", time.Hour)
-	require.False(t, ok)
-
-	_, _, ok = parsePress(nil, time.Second)
+	_, _, ok = parsePress("x", time.Hour, initialStateWindow)
 	require.False(t, ok)
 
-	_, _, ok = parsePress(nil, initialStateWindow-time.Nanosecond)
+	_, _, ok = parsePress(nil, time.Second, initialStateWindow)
 	require.False(t, ok)
-	_, _, ok = parsePress(nil, initialStateWindow)
+
+	_, _, ok = parsePress(nil, initialStateWindow-time.Nanosecond, initialStateWindow)
+	require.False(t, ok)
+	_, _, ok = parsePress(nil, initialStateWindow, initialStateWindow)
 	require.True(t, ok)
 
-	ev, code, ok := parsePress(nil, 3*time.Second)
+	ev, code, ok := parsePress(nil, 3*time.Second, initialStateWindow)
 	require.True(t, ok)
 	require.Equal(t, "single_press", ev)
 	require.Zero(t, code)
@@ -413,4 +413,26 @@ func TestEventsStatusLastPress(t *testing.T) {
 	d := newDoorbell("door", "cam", "")
 	d.handleEvent(9, []byte(`{"characteristics":[{"aid":1,"iid":9,"value":2}]}`), time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
 	require.Equal(t, "2026-01-02T03:04:05Z", eventsStatusFor(d).LastPress)
+}
+
+func TestReconnectDelay(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	// never subscribed (dial or setup failed)
+	require.Equal(t, 10*time.Second, reconnectDelay(time.Time{}, now))
+	// subscribed but dropped right away, no tight loop
+	require.Equal(t, 10*time.Second, reconnectDelay(now.Add(-59*time.Second), now))
+	// lived long enough
+	require.Equal(t, time.Second, reconnectDelay(now.Add(-60*time.Second), now))
+	require.Equal(t, time.Second, reconnectDelay(now.Add(-time.Hour), now))
+}
+
+func TestDefaultInitialWindow(t *testing.T) {
+	require.Equal(t, 2*time.Second, newDoorbell("a", "b", "").initialWindow)
+}
+
+func TestUnsupportedSchemeNotQuoted(t *testing.T) {
+	_, err := validateWebhookURL("secretuser:pw@example.com/x")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "secretuser")
 }
