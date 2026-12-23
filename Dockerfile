@@ -26,17 +26,21 @@ RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 go build -ldfl
 # 2. Download ffmpeg-homebridge (has libfdk_aac for HomeKit backchannel audio)
 FROM alpine:3.21 AS ffmpeg-homebridge
 ARG TARGETARCH
+ARG FFMPEG_HOMEBRIDGE_VERSION="v2.2.2"
 
 RUN apk add --no-cache curl tar
 RUN if [ "${TARGETARCH}" = "amd64" ]; then \
       ARCH="x86_64"; \
+      SHA256="b29b9d64111410a322e5e5558d1c4f968864ca44630329dc6cd31295997999a3"; \
     elif [ "${TARGETARCH}" = "arm64" ]; then \
       ARCH="aarch64"; \
+      SHA256="3ed1724533921b6b54d1fd35802af62abd29e8672e0afb94bb2f8c18158323a3"; \
     else \
       echo "Unsupported architecture: ${TARGETARCH}" && exit 1; \
     fi && \
-    curl -fsSL "https://github.com/homebridge/ffmpeg-for-homebridge/releases/latest/download/ffmpeg-alpine-${ARCH}.tar.gz" \
+    curl -fsSL "https://github.com/homebridge/ffmpeg-for-homebridge/releases/download/${FFMPEG_HOMEBRIDGE_VERSION}/ffmpeg-alpine-${ARCH}.tar.gz" \
       -o /tmp/ffmpeg-homebridge.tar.gz && \
+    echo "${SHA256}  /tmp/ffmpeg-homebridge.tar.gz" | sha256sum -c - && \
     mkdir -p /tmp/ffmpeg-homebridge && \
     tar -xzf /tmp/ffmpeg-homebridge.tar.gz -C /tmp/ffmpeg-homebridge && \
     cp /tmp/ffmpeg-homebridge/usr/local/bin/ffmpeg /usr/local/bin/ffmpeg-homebridge && \
