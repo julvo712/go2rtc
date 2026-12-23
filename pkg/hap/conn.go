@@ -90,9 +90,12 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		return
 	}
 
-	n = int(binary.LittleEndian.Uint16(verify))
+	size := int(binary.LittleEndian.Uint16(verify))
+	if size > packetSizeMax {
+		return 0, errors.New("hap: packet is too big")
+	}
 
-	ciphertext := make([]byte, n+Overhead)
+	ciphertext := make([]byte, size+Overhead)
 	if _, err = io.ReadFull(c.rw, ciphertext); err != nil {
 		return
 	}
@@ -101,10 +104,12 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	binary.LittleEndian.PutUint64(nonce, c.decryptCnt)
 	c.decryptCnt++
 
-	_, err = chacha20poly1305.DecryptAndVerify(c.decryptKey, b[:0], nonce, ciphertext, verify)
+	if _, err = chacha20poly1305.DecryptAndVerify(c.decryptKey, b[:0], nonce, ciphertext, verify); err != nil {
+		return
+	}
 
-	c.recv += n
-	return
+	c.recv += size
+	return size, nil
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {

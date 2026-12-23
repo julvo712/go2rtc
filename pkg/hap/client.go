@@ -25,6 +25,8 @@ import (
 const (
 	ConnDialTimeout = time.Second * 3
 	ConnDeadline    = time.Second * 3
+
+	HandshakeTimeout = 10 * time.Second
 )
 
 // Client for HomeKit. DevicePublic can be null.
@@ -99,11 +101,22 @@ func (c *Client) Dial() (err error) {
 		return false
 	})
 
-	// TODO: close conn on error
-	if c.Conn, err = net.DialTimeout("tcp", c.DeviceAddress, ConnDialTimeout); err != nil {
+	conn, err := net.DialTimeout("tcp", c.DeviceAddress, ConnDialTimeout)
+	if err != nil {
 		return
 	}
 
+	defer func() {
+		if err != nil {
+			_ = conn.Close()
+		}
+	}()
+
+	if err = conn.SetDeadline(time.Now().Add(HandshakeTimeout)); err != nil {
+		return
+	}
+
+	c.Conn = conn
 	c.reader = bufio.NewReader(c.Conn)
 
 	// STEP M1: send our session public to device
@@ -220,12 +233,19 @@ func (c *Client) Dial() (err error) {
 		return newResponseError(cipherM3, plainM4)
 	}
 
-	rw := bufio.NewReadWriter(c.reader, bufio.NewWriter(c.Conn))
+	rw := bufio.NewReadWriter(c.reader, bufio.NewWriter(conn))
 
 	// like tls.Client wrapper over net.Conn
-	if c.Conn, err = NewConn(c.Conn, rw, sessionShared, true); err != nil {
+	hapConn, err := NewConn(conn, rw, sessionShared, true)
+	if err != nil {
 		return
 	}
+
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+
+	c.Conn = hapConn
 	// new reader for new conn
 	c.reader = bufio.NewReader(c.Conn)
 
@@ -243,7 +263,16 @@ func (c *Client) Close() error {
 // HTTP responses from EVENT/1.0 push notifications on the encrypted
 // connection.  Must be called before SubscribeEvent and before any
 // concurrent request/response exchange that could race with events.
+// Repeated calls are no-op.
 func (c *Client) StartEventsReader() {
+	if c.res != nil {
+		return
+	}
+
+	// must exist before the first request, otherwise Do reads from the conn
+	// concurrently with eventsReader
+	c.res = make(chan *http.Response, 1)
+
 	go c.eventsReader()
 }
 
@@ -266,13 +295,39 @@ func (c *Client) SubscribeEvent(iid uint64) error {
 		return err
 	}
 
-	_, _ = io.ReadAll(res.Body)
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return nil // 204 No Content
+	}
+
+	v = JSONCharacters{}
+	if err = json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	for _, char := range v.Value {
+		if char.Status != nil && char.Status != float64(0) {
+			return fmt.Errorf("hap: subscribe to %d.%d failed with status: %v", char.AID, char.IID, char.Status)
+		}
+	}
 	return nil
 }
 
-func (c *Client) eventsReader() {
-	c.res = make(chan *http.Response)
+// Ping checks that the accessory still answers, by reading the characteristic
+// id (format "aid.iid"). The connection is unusable after an error.
+func (c *Client) Ping(id string, timeout time.Duration) error {
+	if err := c.Conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	if _, err := c.GetCharacters(id); err != nil {
+		return err
+	}
+	return c.Conn.SetReadDeadline(time.Time{})
+}
 
+func (c *Client) eventsReader() {
 	for {
 		var res *http.Response
 		if res, c.err = ReadResponse(c.reader, nil); c.err != nil {
@@ -302,8 +357,15 @@ func (c *Client) GetAccessories() ([]*Accessory, error) {
 		return nil, err
 	}
 
+	// important to read the body to the end, with chunked encoding
+	// json.Decoder can leave the last chunk for the next request
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+
 	var v JSONAccessories
-	if err = json.NewDecoder(res.Body).Decode(&v); err != nil {
+	if err = json.Unmarshal(data, &v); err != nil {
 		return nil, err
 	}
 
