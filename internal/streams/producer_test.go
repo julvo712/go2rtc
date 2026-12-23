@@ -614,18 +614,56 @@ func TestReconnectWithOtherCodec(t *testing.T) {
 	resetTestStreams(t)
 
 	synctest.Test(t, func(t *testing.T) {
-		old, replacement := newReconnectTestProducer(), newReconnectTestProducer()
-		replacement.Medias[0].Codecs[0].Name = core.CodecH265
+		newCamera := func(videoCodec string) *backchannelTestProducer {
+			cam := newReconnectTestProducer()
+			cam.Medias[0].Codecs[0].Name = videoCodec
+			cam.Medias = append(cam.Medias, &core.Media{
+				Kind:      core.KindAudio,
+				Direction: core.DirectionRecvonly,
+				Codecs:    []*core.Codec{{Name: core.CodecPCMA, ClockRate: 8000}},
+			})
+			return cam
+		}
+		old, replacement := newCamera(core.CodecH264), newCamera(core.CodecH265)
 		HandleFunc("reconnect", func(string) (core.Producer, error) { return replacement, nil })
 
 		p := &Producer{url: "reconnect:camera", conn: old, state: stateStart, workerID: 1}
+		viewer := &trackTestConsumer{packets: make(chan *core.Packet, 1)}
+		for _, media := range old.Medias {
+			track, err := old.GetTrack(media, media.Codecs[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.receivers = append(p.receivers, track)
+			_ = viewer.AddTrack(media, media.Codecs[0], track)
+		}
 		defer func() {
+			_ = viewer.Stop()
 			p.stopUnused()
 			synctest.Wait()
 		}()
+
 		p.reconnect(1, 0)
 		if p.connection() != replacement || !p.started() {
 			t.Fatal("source with a new codec was not accepted")
+		}
+		if viewer.Senders[0].HasParent() {
+			t.Fatal("video was kept without a matching codec")
+		}
+		if len(replacement.Receivers) != 1 || !viewer.Senders[1].HasParent() {
+			t.Fatal("audio was not moved to the replacement")
+		}
+
+		packet := &core.Packet{}
+		replacement.Receivers[0].Input(packet)
+		synctest.Wait()
+		select {
+		case got := <-viewer.packets:
+			if got != packet {
+				t.Fatal("unexpected packet from the replacement")
+			}
+		default:
+			t.Fatal("no audio from the replacement")
 		}
 	})
 }

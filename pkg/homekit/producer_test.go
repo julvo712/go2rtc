@@ -60,9 +60,28 @@ func TestMediasDeadline(t *testing.T) {
 		require.Fail(t, "GetMedias is blocked by the camera")
 	}
 
-	// the deadline is only for this request
+	// streams asks again for every media of a consumer, this must neither wait
+	// nor read the late answer
+	start := time.Now()
+	require.Empty(t, c.GetMedias())
 	resume()
-	require.NotEmpty(t, c.GetMedias())
+	time.Sleep(100 * time.Millisecond)
+	require.Empty(t, c.GetMedias())
+	require.Less(t, time.Since(start), time.Second)
+
+	stopped := make(chan struct{})
+	go func() {
+		_ = c.Stop()
+		close(stopped)
+	}()
+	waitDone(t, stopped)
+}
+
+func TestMediasDeadlineReset(t *testing.T) {
+	_, c, _ := dialFakeCamera(t, "") // calls GetMedias
+	time.Sleep(core.ConnDeadline + 500*time.Millisecond)
+	_, err := c.hap.GetFirstAccessory()
+	require.NoError(t, err)
 }
 
 func TestMicLeavesDuringUnmute(t *testing.T) {

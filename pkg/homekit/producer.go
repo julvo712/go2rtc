@@ -99,6 +99,8 @@ func (c *Client) GetMedias() []*core.Media {
 
 	acc, err := c.hap.GetFirstAccessory()
 	if err != nil {
+		// a late answer would be read as the response to the next request
+		_ = c.hap.Close()
 		return nil
 	}
 
