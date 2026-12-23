@@ -39,7 +39,7 @@ type Client struct {
 	backchannelCodec   *core.Codec                 // codec of the backchannel track (for deferred start)
 	backchannelTrack   *core.Receiver              // backchannel track (for deferred start)
 	backchannelSender  *core.Sender                // sender of the current mic
-	backchannelPending *core.Sender                // placeholder until Start, never started
+	backchannelPending *core.Sender                // placeholder until the mic is started
 	backchannel        *backchannelPipeline        // ffmpeg Opus→AAC-ELD transcoder
 	probeEncoder       func() (*eldEncoder, error) // replaced in tests
 	sequencer          *rtpSequencer               // numbers all packets to audioSession
@@ -199,21 +199,21 @@ func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Rece
 	c.backchannelCodec = codec
 	c.backchannelTrack = track
 
+	// The streams module forgets a mic track without senders, so it would not
+	// be restored after a reconnect. A mic that leaves detaches the placeholder.
+	pending := core.NewSender(media, codec).WithParent(track)
+	c.releasePending()
+	c.backchannelPending = pending
+
 	// If Start() already ran, start backchannel immediately.
 	// This handles the case where a mic consumer (e.g. WebRTC) connects after
 	// a non-mic consumer (e.g. MSE) already triggered Start().
 	if c.backchannelReady {
 		if err := c.startBackchannel(); err != nil {
+			c.releasePending()
 			return fmt.Errorf("homekit: late backchannel start: %w", err)
 		}
-		return nil
 	}
-
-	// The streams module forgets a mic track without senders, so it would not
-	// be restored after a reconnect.
-	pending := core.NewSender(media, codec).WithParent(track)
-	c.releasePending()
-	c.backchannelPending = pending
 
 	return nil
 }
@@ -288,6 +288,8 @@ func (c *Client) startDeferredBackchannel() {
 	}
 }
 
+var errMicGone = errors.New("homekit: mic disconnected during start")
+
 // startBackchannel wires up the backchannel audio pipeline after the SRTP
 // session has been established. It replaces the previous mic, the newest wins.
 // Must be called with backchannelMu held.
@@ -305,6 +307,10 @@ func (c *Client) startBackchannel() error {
 	}
 
 	c.unmuteSpeaker()
+	if !c.backchannelPending.HasParent() {
+		c.releasePending()
+		return errMicGone // keep the current mic
+	}
 	c.stopBackchannel()
 
 	media := &core.Media{
@@ -338,9 +344,14 @@ func (c *Client) startBackchannel() error {
 	}
 
 	sender.HandleRTP(track)
+	gone := !c.backchannelPending.HasParent()
 	c.releasePending() // after HandleRTP, so the track always has a sender
 	c.backchannelSender = sender
 	c.Senders = append(c.Senders, sender)
+	if gone {
+		c.stopBackchannel()
+		return errMicGone
+	}
 	return nil
 }
 

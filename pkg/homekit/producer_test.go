@@ -65,6 +65,93 @@ func TestMediasDeadline(t *testing.T) {
 	require.NotEmpty(t, c.GetMedias())
 }
 
+func TestMicLeavesDuringUnmute(t *testing.T) {
+	t.Run("late", func(t *testing.T) {
+		bin, pids := fakeFFmpeg(t, "exec sleep 100")
+		cam, c, _ := dialFakeCamera(t, bin)
+		c.backchannelReady = true
+
+		media, codec, current := micTrack(core.CodecOpus)
+		require.NoError(t, c.AddTrack(media, codec, current))
+
+		resume := cam.stall(t)
+		media, codec, gone := micTrack(core.CodecOpus)
+		done := make(chan error, 1)
+		go func() { done <- c.AddTrack(media, codec, gone) }()
+		eventually(t, func() bool { return cam.hanging.Load() == 1 }, "no unmute")
+		gone.Close()
+		resume()
+
+		require.Error(t, <-done)
+		require.False(t, gone.HasSenders())
+		require.True(t, current.HasSenders())
+		require.Len(t, c.Senders, 1)
+		require.Len(t, pids(), 1)
+		require.True(t, pidExists(pids()[0]))
+	})
+
+	t.Run("deferred", func(t *testing.T) {
+		bin, pids := fakeFFmpeg(t, "exec sleep 100")
+		cam, c, _ := dialFakeCamera(t, bin)
+
+		media, codec, gone := micTrack(core.CodecOpus)
+		require.NoError(t, c.AddTrack(media, codec, gone))
+
+		resume := cam.stall(t)
+		done := make(chan struct{})
+		go func() {
+			c.startDeferredBackchannel()
+			close(done)
+		}()
+		eventually(t, func() bool { return cam.hanging.Load() == 1 }, "no unmute")
+		gone.Close()
+		resume()
+
+		waitDone(t, done)
+		require.False(t, gone.HasSenders())
+		require.Empty(t, c.Senders)
+		require.Empty(t, pids())
+
+		// the next mic is not affected
+		media, codec, next := micTrack(core.CodecOpus)
+		require.NoError(t, c.AddTrack(media, codec, next))
+		require.True(t, next.HasSenders())
+		require.Len(t, c.Senders, 1)
+	})
+}
+
+// the mic can also leave after the unmute, while the previous one is stopped
+func TestMicLeavesDuringReplace(t *testing.T) {
+	bin, pids := fakeFFmpeg(t, "exec sleep 100")
+	c, _ := testClient(t, bin)
+
+	busy, release := make(chan struct{}), make(chan struct{})
+	media, codec, old := micTrack(core.CodecOpus)
+	sender := core.NewSender(media, codec)
+	sender.Handler = func(*rtp.Packet) {
+		close(busy)
+		<-release
+	}
+	sender.HandleRTP(old)
+	c.backchannelSender, c.Senders = sender, []*core.Sender{sender}
+	old.WriteRTP(opusPacket())
+	<-busy
+
+	media, codec, gone := micTrack(core.CodecOpus)
+	done := make(chan error, 1)
+	go func() { done <- c.AddTrack(media, codec, gone) }()
+	eventually(t, func() bool { return sender.State() == "closed" }, "previous mic not stopped")
+	gone.Close()
+	close(release)
+
+	require.Error(t, <-done)
+	require.False(t, gone.HasSenders())
+	require.Empty(t, c.Senders)
+	for _, pid := range pids() {
+		require.False(t, pidExists(pid), "encoder still runs")
+	}
+}
+
 // fakeBoth is the encoder of the mic or the decoder of the camera audio.
 const fakeBoth = `case "$*" in *pipe:1) ` + fakeEncoder + `;; esac
 ` + fakeDecoder
