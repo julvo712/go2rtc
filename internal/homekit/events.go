@@ -219,6 +219,11 @@ func (d *doorbell) markOK(now time.Time) {
 }
 
 func (d *doorbell) run() error {
+	// first, so that every early return tells loop() this connection never subscribed
+	d.mu.Lock()
+	d.subscribedAt = time.Time{}
+	d.mu.Unlock()
+
 	stream := streams.Get(d.stream)
 	if stream == nil {
 		return fmt.Errorf("stream %q not found", d.stream)
@@ -233,11 +238,6 @@ func (d *doorbell) run() error {
 	if _, err := neturl.Parse(rawURL); err != nil {
 		return errors.New("malformed homekit URL")
 	}
-
-	// also tells loop() that this connection never subscribed
-	d.mu.Lock()
-	d.subscribedAt = time.Time{}
-	d.mu.Unlock()
 
 	log.Info().Msgf("[events] %s: connecting to %s", d.name, d.stream)
 

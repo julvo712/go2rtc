@@ -436,3 +436,17 @@ func TestUnsupportedSchemeNotQuoted(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "secretuser")
 }
+
+func TestRunResetsSubscribedAtOnEarlyError(t *testing.T) {
+	d := newDoorbell("door", "no-such-stream-for-reset-test", "")
+	old := time.Now().Add(-time.Hour)
+	d.subscribedAt = old
+
+	require.Error(t, d.run())
+
+	d.mu.Lock()
+	got := d.subscribedAt
+	d.mu.Unlock()
+	require.True(t, got.IsZero())
+	require.Equal(t, reconnectSlow, reconnectDelay(got, time.Now()))
+}
