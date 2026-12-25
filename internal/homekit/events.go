@@ -128,9 +128,11 @@ type doorbell struct {
 	lastPress    time.Time
 	subscribedAt time.Time
 
-	// the accessory reported an active subscription at least once,
 	// only used by the listener goroutine
-	eventStateSeen bool
+	eventStateAnswered    bool // the accessory answered the event state query once
+	skipEventState        bool // use only the plain ping
+	subscriptionConfirmed bool // on the current connection
+	subscriptionLost      bool // until the accessory confirms a new one, blocks lastOK
 }
 
 func newDoorbell(name, stream, webhook string) *doorbell {
@@ -227,6 +229,7 @@ func (d *doorbell) run() error {
 	d.mu.Lock()
 	d.subscribedAt = time.Time{}
 	d.mu.Unlock()
+	d.subscriptionConfirmed = false
 
 	stream := streams.Get(d.stream)
 	if stream == nil {
@@ -293,7 +296,9 @@ func (d *doorbell) run() error {
 	d.mu.Lock()
 	d.subscribedAt = now
 	d.connected = true
-	d.lastOK = now
+	if !d.subscriptionLost {
+		d.lastOK = now
+	}
 	d.mu.Unlock()
 
 	log.Info().Msgf("[events] %s: subscribed to doorbell events", d.name)
@@ -312,7 +317,9 @@ func (d *doorbell) run() error {
 		if err = d.keepalive(client, iid); err != nil {
 			return fmt.Errorf("keepalive failed: %w", err)
 		}
-		d.markOK(time.Now())
+		if !d.subscriptionLost {
+			d.markOK(time.Now())
+		}
 	}
 }
 
@@ -327,25 +334,36 @@ type eventClient interface {
 // subscription is still active. Otherwise a listener could answer every ping
 // and never get a press.
 func (d *doorbell) keepalive(client eventClient, iid uint64) error {
-	active, known, err := client.EventState(iid, d.pingTimeout)
-	if err != nil {
-		return err
-	}
-	if !known {
-		return client.Ping(fmt.Sprintf("%d.%d", hap.DeviceAID, iid), d.pingTimeout)
-	}
-	if active {
-		if !d.eventStateSeen {
-			d.eventStateSeen = true
-			log.Info().Msgf("[events] %s: accessory confirms the subscription", d.name)
+	if !d.skipEventState {
+		active, known, err := client.EventState(iid, d.pingTimeout)
+		if err != nil {
+			// the accessory may ignore this query instead of rejecting it
+			if !d.eventStateAnswered {
+				d.skipEventState = true
+			}
+			return err
 		}
-		return nil
+		d.eventStateAnswered = true
+
+		switch {
+		case active:
+			if !d.subscriptionConfirmed {
+				log.Info().Msgf("[events] %s: accessory confirms the subscription", d.name)
+			}
+			d.subscriptionConfirmed = true
+			d.subscriptionLost = false
+			return nil
+		case known && d.subscriptionConfirmed:
+			d.subscriptionLost = true
+			return errSubscriptionLost
+		case known:
+			// Never confirmed on this connection, so another reconnect won't
+			// help. Stay connected, events may arrive anyway.
+			return nil
+		}
 	}
-	// an accessory that never reported true may just not maintain the flag
-	if d.eventStateSeen {
-		return errSubscriptionLost
-	}
-	return nil
+
+	return client.Ping(fmt.Sprintf("%d.%d", hap.DeviceAID, iid), d.pingTimeout)
 }
 
 // parsePress maps the raw characteristic value to an event. A null value
