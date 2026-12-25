@@ -127,6 +127,10 @@ type doorbell struct {
 	lastOK       time.Time
 	lastPress    time.Time
 	subscribedAt time.Time
+
+	// the accessory reported an active subscription at least once,
+	// only used by the listener goroutine
+	eventStateSeen bool
 }
 
 func newDoorbell(name, stream, webhook string) *doorbell {
@@ -295,7 +299,6 @@ func (d *doorbell) run() error {
 	log.Info().Msgf("[events] %s: subscribed to doorbell events", d.name)
 
 	// keepalive detects dead connections faster than TCP timeouts
-	id := fmt.Sprintf("%d.%d", hap.DeviceAID, iid)
 	ticker := time.NewTicker(d.pingInterval)
 	defer ticker.Stop()
 
@@ -306,11 +309,43 @@ func (d *doorbell) run() error {
 		case <-ticker.C:
 		}
 
-		if err = client.Ping(id, d.pingTimeout); err != nil {
+		if err = d.keepalive(client, iid); err != nil {
 			return fmt.Errorf("keepalive failed: %w", err)
 		}
 		d.markOK(time.Now())
 	}
+}
+
+var errSubscriptionLost = errors.New("accessory lost the event subscription")
+
+type eventClient interface {
+	EventState(iid uint64, timeout time.Duration) (active, known bool, err error)
+	Ping(id string, timeout time.Duration) error
+}
+
+// keepalive checks the connection and, if the accessory reports it, that the
+// subscription is still active. Otherwise a listener could answer every ping
+// and never get a press.
+func (d *doorbell) keepalive(client eventClient, iid uint64) error {
+	active, known, err := client.EventState(iid, d.pingTimeout)
+	if err != nil {
+		return err
+	}
+	if !known {
+		return client.Ping(fmt.Sprintf("%d.%d", hap.DeviceAID, iid), d.pingTimeout)
+	}
+	if active {
+		if !d.eventStateSeen {
+			d.eventStateSeen = true
+			log.Info().Msgf("[events] %s: accessory confirms the subscription", d.name)
+		}
+		return nil
+	}
+	// an accessory that never reported true may just not maintain the flag
+	if d.eventStateSeen {
+		return errSubscriptionLost
+	}
+	return nil
 }
 
 // parsePress maps the raw characteristic value to an event. A null value

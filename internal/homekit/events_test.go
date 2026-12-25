@@ -3,6 +3,7 @@ package homekit
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -449,4 +450,62 @@ func TestRunResetsSubscribedAtOnEarlyError(t *testing.T) {
 	d.mu.Unlock()
 	require.True(t, got.IsZero())
 	require.Equal(t, reconnectSlow, reconnectDelay(got, time.Now()))
+}
+
+type fakeEventClient struct {
+	active, known bool
+	stateErr      error
+	pingErr       error
+	pings         int
+}
+
+func (f *fakeEventClient) EventState(uint64, time.Duration) (active, known bool, err error) {
+	return f.active, f.known, f.stateErr
+}
+
+func (f *fakeEventClient) Ping(string, time.Duration) error {
+	f.pings++
+	return f.pingErr
+}
+
+func TestKeepaliveLostSubscription(t *testing.T) {
+	d := newDoorbell("door", "door", "")
+	c := &fakeEventClient{active: true, known: true}
+	require.NoError(t, d.keepalive(c, 5))
+
+	// the connection is alive, but the accessory forgot the subscription
+	c.active = false
+	require.ErrorIs(t, d.keepalive(c, 5), errSubscriptionLost)
+
+	// still lost on the next connection
+	require.ErrorIs(t, d.keepalive(c, 5), errSubscriptionLost)
+
+	c.active = true
+	require.NoError(t, d.keepalive(c, 5))
+	require.Zero(t, c.pings)
+}
+
+func TestKeepaliveNeverConfirmed(t *testing.T) {
+	// an accessory that always reports false must not cause a reconnect loop
+	d := newDoorbell("door", "door", "")
+	c := &fakeEventClient{active: false, known: true}
+	require.NoError(t, d.keepalive(c, 5))
+	require.NoError(t, d.keepalive(c, 5))
+}
+
+func TestKeepaliveUnknownFallsBackToPing(t *testing.T) {
+	d := newDoorbell("door", "door", "")
+	c := &fakeEventClient{}
+	require.NoError(t, d.keepalive(c, 5))
+	require.Equal(t, 1, c.pings)
+
+	c.pingErr = errors.New("ping")
+	require.ErrorIs(t, d.keepalive(c, 5), c.pingErr)
+}
+
+func TestKeepaliveDeadConnection(t *testing.T) {
+	d := newDoorbell("door", "door", "")
+	c := &fakeEventClient{stateErr: errors.New("timeout")}
+	require.ErrorIs(t, d.keepalive(c, 5), c.stateErr)
+	require.Zero(t, c.pings)
 }

@@ -342,6 +342,41 @@ func (c *Client) Ping(id string, timeout time.Duration) error {
 	return c.Conn.SetReadDeadline(time.Time{})
 }
 
+// EventState reads whether the accessory still sends events for the
+// characteristic over this connection. An answer without this info (it is
+// optional) returns known=false and doesn't prove that the accessory is fine.
+// The connection is unusable after an error.
+func (c *Client) EventState(iid uint64, timeout time.Duration) (active, known bool, err error) {
+	if err = c.Conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return false, false, err
+	}
+
+	res, err := c.Get(fmt.Sprintf("%s?id=%d.%d&ev=1", PathCharacteristics, DeviceAID, iid))
+	if res == nil {
+		return false, false, err
+	}
+
+	// read to the end also with an error status, the connection stays in use
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return false, false, err
+	}
+	if err = c.Conn.SetReadDeadline(time.Time{}); err != nil {
+		return false, false, err
+	}
+
+	var v JSONCharacters
+	if json.Unmarshal(data, &v) != nil {
+		return false, false, nil
+	}
+	for _, char := range v.Value {
+		if char.AID == DeviceAID && char.IID == iid {
+			active, known = char.Event.(bool)
+		}
+	}
+	return active, known, nil
+}
+
 func (c *Client) eventsReader() {
 	for {
 		var res *http.Response

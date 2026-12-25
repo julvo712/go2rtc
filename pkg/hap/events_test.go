@@ -186,6 +186,69 @@ func TestPingClearsDeadline(t *testing.T) {
 	require.NoError(t, within(t, 2*time.Second, func() error { return c.Ping("1.5", 200*time.Millisecond) }))
 }
 
+func TestEventState(t *testing.T) {
+	tests := []struct {
+		name          string
+		response      string
+		active, known bool
+	}{
+		{"subscribed", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":5,"value":null,"ev":true}]}`), true, true},
+		{"not subscribed", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":5,"value":null,"ev":false}]}`), false, true},
+		{"multi status", jsonResponse("207 Multi-Status", `{"characteristics":[{"aid":1,"iid":5,"status":0,"ev":true}]}`), true, true},
+		{"not reported", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":5,"value":null}]}`), false, false},
+		{"other characteristic", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":6,"ev":false}]}`), false, false},
+		{"rejected", jsonResponse("400 Bad Request", `{"status":-70410}`), false, false},
+		{"no json", jsonResponse("200 OK", "oops"), false, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c, acc, _ := encPair(t)
+			uri := make(chan string, 1)
+			go serve(acc, func(req *http.Request) string {
+				uri <- req.RequestURI
+				return test.response
+			})
+			c.StartEventsReader()
+
+			var active, known bool
+			require.NoError(t, within(t, 2*time.Second, func() (err error) {
+				active, known, err = c.EventState(5, time.Second)
+				return
+			}))
+			require.Equal(t, test.active, active)
+			require.Equal(t, test.known, known)
+			require.Contains(t, <-uri, "id=1.5&ev=1")
+		})
+	}
+}
+
+func TestEventStateTimeout(t *testing.T) {
+	c, _, _ := encPair(t)
+	c.StartEventsReader()
+
+	require.Error(t, within(t, time.Second, func() error {
+		_, _, err := c.EventState(5, 200*time.Millisecond)
+		return err
+	}))
+}
+
+func TestEventStateClearsDeadline(t *testing.T) {
+	// also after a rejected request, because the connection stays in use
+	for _, status := range []string{"200 OK", "400 Bad Request"} {
+		c, acc, _ := encPair(t)
+		go serve(acc, func(*http.Request) string { return jsonResponse(status, `{}`) })
+		c.StartEventsReader()
+
+		for i := 0; i < 2; i++ {
+			require.NoError(t, within(t, 2*time.Second, func() error {
+				_, _, err := c.EventState(5, 200*time.Millisecond)
+				return err
+			}), status)
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+}
+
 func TestDoAfterClose(t *testing.T) {
 	// the accessory closes the conn while the client waits for the response
 	for i := 0; i < 50; i++ {

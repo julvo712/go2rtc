@@ -159,7 +159,7 @@ data: {"stream":"doorbell","name":"doorbell","event":"single_press","value":0,"t
 }
 ```
 
-`last_ok` is updated by a successful subscribe and every successful keepalive ping (every 30 seconds). Before the first success `last_ok` is empty and `last_ok_age_s` counts from listener start. A large `last_ok_age_s` (for example above 900) means the listener is down, so it is suited for a watchdog.
+`last_ok` is updated by a successful subscribe and every successful keepalive ping (every 30 seconds). If the accessory reports the state of its event subscriptions, the ping also checks that the subscription is still active and reconnects when it is lost. Before the first success `last_ok` is empty and `last_ok_age_s` counts from listener start. A large `last_ok_age_s` (for example above 900) means the listener is down, so it is suited for a watchdog.
 
 ### Home Assistant Example
 
