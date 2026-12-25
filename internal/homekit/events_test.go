@@ -3,6 +3,7 @@ package homekit
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -449,4 +450,61 @@ func TestRunResetsSubscribedAtOnEarlyError(t *testing.T) {
 	d.mu.Unlock()
 	require.True(t, got.IsZero())
 	require.Equal(t, reconnectSlow, reconnectDelay(got, time.Now()))
+}
+
+type fakeEventClient struct {
+	active, known bool
+	stateErr      error
+	pingErr       error
+	pings         int
+}
+
+func (f *fakeEventClient) EventState(uint64, time.Duration) (active, known bool, err error) {
+	return f.active, f.known, f.stateErr
+}
+
+func (f *fakeEventClient) Ping(string, time.Duration) error {
+	f.pings++
+	return f.pingErr
+}
+
+func TestKeepaliveNeverConfirmed(t *testing.T) {
+	// an accessory that always reports false must not cause a reconnect loop
+	d := newDoorbell("door", "door", "")
+	c := &fakeEventClient{active: false, known: true}
+	require.NoError(t, d.keepalive(c, 5))
+	require.NoError(t, d.keepalive(c, 5))
+	require.False(t, d.subscriptionLost)
+}
+
+func TestKeepaliveUnknownFallsBackToPing(t *testing.T) {
+	d := newDoorbell("door", "door", "")
+	c := &fakeEventClient{}
+	require.NoError(t, d.keepalive(c, 5))
+	require.Equal(t, 1, c.pings)
+
+	c.pingErr = errors.New("ping")
+	require.ErrorIs(t, d.keepalive(c, 5), c.pingErr)
+}
+
+func TestKeepaliveDeadConnection(t *testing.T) {
+	d := newDoorbell("door", "door", "")
+	c := &fakeEventClient{stateErr: errors.New("timeout")}
+	require.ErrorIs(t, d.keepalive(c, 5), c.stateErr)
+	require.Zero(t, c.pings)
+
+	// never answered, so the next connection uses the plain ping
+	require.NoError(t, d.keepalive(c, 5))
+	require.Equal(t, 1, c.pings)
+}
+
+func TestKeepaliveDeadConnectionAfterAnswer(t *testing.T) {
+	d := newDoorbell("door", "door", "")
+	c := &fakeEventClient{active: true, known: true}
+	require.NoError(t, d.keepalive(c, 5))
+
+	c.stateErr = errors.New("timeout")
+	require.Error(t, d.keepalive(c, 5))
+	require.Error(t, d.keepalive(c, 5))
+	require.Zero(t, c.pings, "the query is supported, a dead connection must not disable it")
 }

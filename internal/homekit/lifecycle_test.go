@@ -32,6 +32,7 @@ type accOpts struct {
 	pings         int             // answered pings, then silent; <0 unlimited
 	afterSub      func(*hap.Conn) // runs after the subscribe response
 	closeAfterSub time.Duration   // >0 closes the connection that long after subscribing
+	eventState    func() bool     // answers the event state query, nil leaves it out
 }
 
 type fakeAcc struct {
@@ -136,7 +137,11 @@ func (f *fakeAcc) handle(srv *hap.Server, conn net.Conn, n int) {
 				continue
 			}
 			pings--
-			_, _ = io.WriteString(acc, jsonResp(charValue("0")))
+			body := charValue("0")
+			if o.eventState != nil && req.URL.Query().Get("ev") == "1" {
+				body = fmt.Sprintf(`{"characteristics":[{"aid":1,"iid":%d,"value":null,"ev":%t}]}`, testIID, o.eventState())
+			}
+			_, _ = io.WriteString(acc, jsonResp(body))
 		}
 	}
 }
@@ -322,4 +327,44 @@ func TestRunReportsDisconnectReason(t *testing.T) {
 	err := waitRun(t, runAsync(d), runTimeout)
 	require.ErrorContains(t, err, "connection closed")
 	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestRunLostSubscription(t *testing.T) {
+	var active atomic.Bool
+	active.Store(true)
+	f := newFakeAcc(t, func(int) accOpts { return accOpts{pings: -1, eventState: active.Load} })
+	d := newTestDoorbell(t, f, "")
+	getLastOK := func() time.Time {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.lastOK
+	}
+	connected := func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return !d.subscribedAt.IsZero()
+	}
+
+	ch := runAsync(d)
+	require.Eventually(t, connected, runTimeout, time.Millisecond)
+	first := getLastOK()
+	require.Eventually(t, func() bool { return getLastOK().After(first) }, runTimeout, time.Millisecond)
+
+	active.Store(false)
+	require.ErrorIs(t, waitRun(t, ch, runTimeout), errSubscriptionLost)
+	lost := getLastOK()
+
+	// The accessory accepts the new subscription but still reports it as
+	// inactive. The connection stays, but last_ok must get old.
+	ch = runAsync(d)
+	require.Eventually(t, connected, runTimeout, time.Millisecond)
+	select {
+	case err := <-ch:
+		t.Fatalf("reconnect loop: %v", err)
+	case <-time.After(10 * d.pingInterval):
+	}
+	require.Equal(t, lost, getLastOK())
+
+	active.Store(true)
+	require.Eventually(t, func() bool { return getLastOK().After(lost) }, runTimeout, time.Millisecond)
 }
