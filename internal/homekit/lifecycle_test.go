@@ -357,7 +357,7 @@ func TestRunLostSubscription(t *testing.T) {
 	// The accessory accepts the new subscription but still reports it as
 	// inactive. The connection stays, but last_ok must get old.
 	ch = runAsync(d)
-	require.Eventually(t, connected, runTimeout, time.Millisecond)
+	require.Eventually(t, func() bool { return f.conns.Load() == 2 && connected() }, runTimeout, time.Millisecond)
 	select {
 	case err := <-ch:
 		t.Fatalf("reconnect loop: %v", err)
