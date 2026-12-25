@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -367,7 +368,8 @@ func (c *Client) EventState(iid uint64, timeout time.Duration) (active, known bo
 
 	var v JSONCharacters
 	if json.Unmarshal(data, &v) != nil {
-		return false, false, nil
+		active, known = malformedEventState(data, iid)
+		return active, known, nil
 	}
 	for _, char := range v.Value {
 		if char.AID == DeviceAID && char.IID == iid {
@@ -375,6 +377,26 @@ func (c *Client) EventState(iid uint64, timeout time.Duration) (active, known bo
 		}
 	}
 	return active, known, nil
+}
+
+var reEventState = regexp.MustCompile(`"ev"\s*:\s*(true|false)\b`)
+
+// malformedEventState handles accessories (seen on an Aqara doorbell) that put the event state
+// behind the characteristic instead of inside it:
+//
+//	{"characteristics":[{"aid":1,"iid":5,"value":null},"ev":true]}
+//
+// The answer has only the one requested characteristic, so the state is
+// unambiguous if it occurs once.
+func malformedEventState(data []byte, iid uint64) (active, known bool) {
+	if !regexp.MustCompile(fmt.Sprintf(`"iid"\s*:\s*%d\b`, iid)).Match(data) {
+		return false, false
+	}
+	m := reEventState.FindAllSubmatch(data, -1)
+	if len(m) != 1 {
+		return false, false
+	}
+	return string(m[0][1]) == "true", true
 }
 
 func (c *Client) eventsReader() {

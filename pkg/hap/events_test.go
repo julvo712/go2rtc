@@ -197,6 +197,10 @@ func TestEventState(t *testing.T) {
 		{"multi status", jsonResponse("207 Multi-Status", `{"characteristics":[{"aid":1,"iid":5,"status":0,"ev":true}]}`), true, true},
 		{"not reported", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":5,"value":null}]}`), false, false},
 		{"other characteristic", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":6,"ev":false}]}`), false, false},
+		{"malformed subscribed", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":5,"value":null},"ev":true]}`), true, true},
+		{"malformed not subscribed", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":5,"value":null},"ev":false]}`), false, true},
+		{"malformed other characteristic", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":55,"value":null},"ev":false]}`), false, false},
+		{"malformed ambiguous", jsonResponse("200 OK", `{"characteristics":[{"aid":1,"iid":5},"ev":true,{"aid":1,"iid":6},"ev":false]}`), false, false},
 		{"rejected", jsonResponse("400 Bad Request", `{"status":-70410}`), false, false},
 		{"no json", jsonResponse("200 OK", "oops"), false, false},
 	}

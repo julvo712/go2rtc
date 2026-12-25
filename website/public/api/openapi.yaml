@@ -1120,6 +1120,8 @@ paths:
         State of every configured doorbell event listener, keyed by event name.
         `last_ok_age_s` counts from the last successful subscribe or keepalive ping,
         before the first success from listener start, so it keeps growing while disconnected.
+        After the accessory lost the event subscription it also keeps growing until the
+        accessory confirms a new one.
       tags: [ HomeKit ]
       responses:
         "200":
